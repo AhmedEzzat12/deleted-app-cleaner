@@ -1,0 +1,172 @@
+import CleanerCore
+import Foundation
+
+/// Lists every catalog location, asks `OrphanMatcher` about each entry, measures survivors and groups them.
+struct FileSystemScanner: Sendable {
+    let home: String
+
+    /// Cap on files visited when measuring one leftover, so a huge cache can't stall the scan.
+    private static let measureFileLimit = 200_000
+
+    func scan(matcher: OrphanMatcher, progress: @Sendable (String) -> Void) async -> [DeletedApp] {
+        var candidates: [ScannedItem] = []
+        for location in LeftoverLocations.all(home: home) {
+            progress("Scanning \((location.path as NSString).abbreviatingWithTildeInPath)")
+            candidates += listItems(in: location)
+        }
+        progress("Checking installer receipts")
+        candidates += ReceiptInspector.receipts()
+
+        // First pass without size/dates: cheap, drops everything installed or excluded.
+        let orphans = candidates.filter { matcher.evaluate($0) != nil }
+
+        progress("Measuring \(orphans.count) leftovers")
+        let measured = await withTaskGroup(of: ScannedItem.self) { group in
+            for item in orphans {
+                group.addTask { Self.measure(item) }
+            }
+            var result: [ScannedItem] = []
+            for await item in group { result.append(item) }
+            return result
+        }
+
+        // Second pass with modification dates, so recently used items get downgraded.
+        let index = matcher.index
+        return LeftoverGrouper.group(measured.compactMap(matcher.evaluate)) { !index.hasInstalledApps(vendor: $0) }
+    }
+
+    private func listItems(in location: LeftoverLocation) -> [ScannedItem] {
+        let fm = FileManager.default
+        guard let names = try? fm.contentsOfDirectory(atPath: location.path) else { return [] }
+        return names.compactMap { name -> ScannedItem? in
+            let path = (location.path as NSString).appendingPathComponent(name)
+            if let required = location.requiredExtensions, !required.contains((name as NSString).pathExtension) { return nil }
+
+            guard let attributes = try? fm.attributesOfItem(atPath: path) else { return nil }
+            let type = attributes[.type] as? FileAttributeType
+            let isSymlink = type == .typeSymbolicLink
+            if location.filesOnly, type == .typeDirectory { return nil }
+
+            var item = ScannedItem(path: path, kind: location.kind, scope: location.scope, isSymlink: isSymlink)
+            if location.kind.isLaunchJob {
+                item.launchJob = Self.readLaunchJob(at: path)
+                item.displayNameHint = item.launchJob?.program.flatMap(Self.appName(inPath:))
+            }
+            if location.kind == .containers || location.kind == .groupContainers {
+                item.declaredOwnerID = Self.containerOwner(at: path)
+            }
+            return item
+        }
+    }
+
+    /// "/Applications/Jump Desktop Connect.app/Contents/MacOS/x" → "Jump Desktop Connect".
+    static func appName(inPath path: String) -> String? {
+        guard let range = path.range(of: ".app/") ?? (path.hasSuffix(".app") ? path.range(of: ".app", options: .backwards) : nil) else { return nil }
+        let bundlePath = String(path[..<range.lowerBound])
+        let name = (bundlePath as NSString).lastPathComponent
+        return name.isEmpty ? nil : name
+    }
+
+    /// Owner recorded by containermanagerd. Readable only with Full Disk Access.
+    static func containerOwner(at path: String) -> String? {
+        let metadata = (path as NSString).appendingPathComponent(".com.apple.containermanagerd.metadata.plist")
+        guard let plist = NSDictionary(contentsOfFile: metadata) as? [String: Any] else { return nil }
+        return plist["MCMMetadataIdentifier"] as? String
+    }
+
+    static func readLaunchJob(at path: String) -> LaunchJobInfo? {
+        guard let plist = NSDictionary(contentsOfFile: path) as? [String: Any] else { return nil }
+        let label = plist["Label"] as? String
+        let program = (plist["Program"] as? String) ?? (plist["ProgramArguments"] as? [String])?.first
+        let associated = plist["AssociatedBundleIdentifiers"] as? [String]
+            ?? (plist["AssociatedBundleIdentifiers"] as? String).map { [$0] } ?? []
+        // Relative programs are resolved by launchd via PATH/BundleProgram; we can't judge them.
+        guard let program, program.hasPrefix("/") else {
+            return LaunchJobInfo(label: label, program: nil, programExists: true, associatedBundleIDs: associated)
+        }
+        return LaunchJobInfo(label: label, program: program, programExists: FileManager.default.fileExists(atPath: program),
+                             associatedBundleIDs: associated)
+    }
+
+    /// Adds allocated size and the newest modification date inside the item.
+    static func measure(_ item: ScannedItem) -> ScannedItem {
+        var item = item
+        guard item.kind != .packageReceipt else { return item }
+        let url = URL(fileURLWithPath: item.path)
+        let keys: Set<URLResourceKey> = [.totalFileAllocatedSizeKey, .fileAllocatedSizeKey, .contentModificationDateKey, .isDirectoryKey]
+
+        func sizeAndDate(_ url: URL) -> (Int64, Date?) {
+            let values = try? url.resourceValues(forKeys: keys)
+            let size = Int64(values?.totalFileAllocatedSize ?? values?.fileAllocatedSize ?? 0)
+            return (size, values?.contentModificationDate)
+        }
+
+        var (total, newest) = sizeAndDate(url)
+        if (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true,
+           let enumerator = FileManager.default.enumerator(at: url, includingPropertiesForKeys: Array(keys), options: [], errorHandler: { _, _ in true }) {
+            var visited = 0
+            for case let child as URL in enumerator {
+                let (size, date) = sizeAndDate(child)
+                total += size
+                if let date, date > (newest ?? .distantPast) { newest = date }
+                visited += 1
+                if visited >= measureFileLimit { break }
+            }
+        }
+        item.size = total
+        item.lastModified = newest
+        return item
+    }
+}
+
+/// Inspects installer package receipts via `pkgutil`.
+enum ReceiptInspector {
+    /// Files sampled per package to decide whether anything it installed remains.
+    static let sampleSize = 25
+
+    static func receipts() -> [ScannedItem] {
+        let list = Shell.run("/usr/sbin/pkgutil", ["--pkgs"], timeout: 30)
+        guard list.status == 0 else { return [] }
+        let ids = list.output.split(separator: "\n").map(String.init)
+            .filter { !$0.lowercased().hasPrefix("com.apple.") }
+
+        let results = LockedArray<ScannedItem>()
+        DispatchQueue.concurrentPerform(iterations: ids.count) { index in
+            let id = ids[index]
+            guard let (receipt, appName) = inspect(id) else { return }
+            results.append(ScannedItem(path: (LeftoverLocations.receiptsDirectory as NSString).appendingPathComponent("\(id).plist"),
+                                       kind: .packageReceipt, scope: .system, displayNameHint: appName, receipt: receipt))
+        }
+        return results.values
+    }
+
+    private final class LockedArray<Element: Sendable>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var storage: [Element] = []
+        func append(_ element: Element) { lock.withLock { storage.append(element) } }
+        var values: [Element] { lock.withLock { storage } }
+    }
+
+    /// Receipt evidence, plus the name of the first `.app` the package installed (for display).
+    static func inspect(_ id: String) -> (ReceiptInfo, String?)? {
+        let info = Shell.run("/usr/sbin/pkgutil", ["--pkg-info-plist", id], timeout: 10)
+        guard info.status == 0,
+              let plist = try? PropertyListSerialization.propertyList(from: Data(info.output.utf8), format: nil) as? [String: Any]
+        else { return nil }
+        let volume = (plist["volume"] as? String) ?? "/"
+        let location = (plist["install-location"] as? String) ?? ""
+        let base = ((volume as NSString).appendingPathComponent(location) as NSString).standardizingPath
+
+        let files = Shell.run("/usr/sbin/pkgutil", ["--only-files", "--files", id], timeout: 20)
+        guard files.status == 0 else { return nil }
+        let all = files.output.split(separator: "\n").map(String.init)
+        guard !all.isEmpty else { return nil }
+
+        // Evenly spaced sample across the file list.
+        let step = max(1, all.count / sampleSize)
+        let sample = stride(from: 0, to: all.count, by: step).prefix(sampleSize).map { all[$0] }
+        let remaining = sample.filter { FileManager.default.fileExists(atPath: (base as NSString).appendingPathComponent($0)) }.count
+        let appName = all.lazy.compactMap { FileSystemScanner.appName(inPath: "/" + $0) }.first
+        return (ReceiptInfo(packageID: id, filesChecked: sample.count, filesRemaining: remaining), appName)
+    }
+}
