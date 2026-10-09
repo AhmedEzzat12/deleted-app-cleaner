@@ -15,6 +15,17 @@ public enum LeftoverGrouper {
     ]
 
     /// Vendors that host many unrelated apps; never merged into one group.
+    /// Group for weakly-evidenced items with no known owner: one sidebar row instead of one per folder.
+    public static let unattributedID = "unattributed"
+
+    /// Leading words too generic to identify a vendor ("Shared Data", "User Cache").
+    static let genericLeadingWords: Set<String> = [
+        "shared", "data", "cache", "caches", "user", "users", "temp", "logs", "support", "common", "default", "local",
+        "cloud", "sync", "backup", "desktop", "system", "files", "media", "config", "settings", "update", "updates",
+        "crash", "reports", "storage", "database", "databases", "cookies", "group", "mac", "macos", "apps", "plugin",
+        "plugins", "helper", "service", "services", "agent", "client", "server", "internet", "account", "accounts",
+    ]
+
     static let sharedVendors: Set<String> = ["com.github", "io.github", "com.electron", "org.mozilla", "net.sourceforge", "com.googlecode", "com.company", "com.yourcompany", "com.example"]
 
     private final class Group {
@@ -24,6 +35,8 @@ public enum LeftoverGrouper {
         /// Lowercased vendor, when the group collects everything from a vendor with no installed apps.
         let vendor: String?
         var leftovers: [Leftover] = []
+        /// Fixed display name ("Google", "Unattributed") that wins over derived names.
+        var title: String?
         init(id: String, root: String?, vendor: String? = nil) {
             self.id = id
             self.root = root
@@ -122,7 +135,12 @@ public enum LeftoverGrouper {
             }
         }
 
+        mergeByVendorWord(&groups)
+        collectUnattributed(&groups)
+
         return groups.values.map(makeDeletedApp).sorted { lhs, rhs in
+            // "Unattributed" is a catch-all, not an app: always last.
+            if (lhs.id == unattributedID) != (rhs.id == unattributedID) { return rhs.id == unattributedID }
             if lhs.confidence != rhs.confidence { return lhs.confidence > rhs.confidence }
             if lhs.totalSize != rhs.totalSize { return lhs.totalSize > rhs.totalSize }
             return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
@@ -145,6 +163,53 @@ public enum LeftoverGrouper {
         }
     }
 
+    /// Plain-name groups whose names start with the same vendor word ("google-cloud-tools-java",
+    /// "google-heartbeat-storage") merge, into that vendor's bundle group when there is one.
+    private static func mergeByVendorWord(_ groups: inout [String: Group]) {
+        func isNameOnly(_ group: Group) -> Bool {
+            group.leftovers.allSatisfy { if case .name = $0.owner { true } else { false } }
+                && !group.leftovers.contains { $0.item.displayNameHint != nil }
+        }
+        func leadingWord(_ group: Group) -> String? {
+            guard case .name(let name) = group.leftovers.first?.owner,
+                  let word = InstalledAppIndex.words(name).first, word.count >= 4, !genericLeadingWords.contains(word) else { return nil }
+            return word
+        }
+        // Vendor component of bundle groups: "google" for com.google.Drive.
+        var bundleByWord: [String: Group] = [:]
+        for group in groups.values.sorted(by: { $0.id < $1.id }) {
+            guard let key = group.vendor ?? group.root, let component = key.split(separator: ".").dropFirst().first else { continue }
+            let word = CandidateExtractor.normalizeName(String(component))
+            if word.count >= 4, bundleByWord[word] == nil { bundleByWord[word] = group }
+        }
+        var buckets: [String: [Group]] = [:]
+        for group in groups.values where isNameOnly(group) {
+            if let word = leadingWord(group) { buckets[word, default: []].append(group) }
+        }
+        for (word, members) in buckets {
+            if let target = bundleByWord[word] {
+                for member in members { target.leftovers += member.leftovers; groups[member.id] = nil }
+            } else if members.count >= 2 {
+                let merged = Group(id: "word:\(word)", root: nil)
+                merged.title = word.prefix(1).uppercased() + word.dropFirst()
+                for member in members { merged.leftovers += member.leftovers; groups[member.id] = nil }
+                groups[merged.id] = merged
+            }
+        }
+    }
+
+    /// Single Review items with no known app move into one "Unattributed" group.
+    private static func collectUnattributed(_ groups: inout [String: Group]) {
+        let loners = groups.values.filter { group in
+            group.leftovers.count == 1 && group.leftovers[0].confidence == .low && group.leftovers[0].item.displayNameHint == nil
+        }
+        guard !loners.isEmpty else { return }
+        let bucket = Group(id: unattributedID, root: nil)
+        bucket.title = "Unattributed"
+        for loner in loners { bucket.leftovers += loner.leftovers; groups[loner.id] = nil }
+        groups[bucket.id] = bucket
+    }
+
     private static func makeDeletedApp(_ group: Group) -> DeletedApp {
         let leftovers = group.leftovers.sorted { lhs, rhs in
             let lhsKind = LeftoverKind.allCases.firstIndex(of: lhs.item.kind) ?? 0
@@ -153,7 +218,7 @@ public enum LeftoverGrouper {
         }
         var seen = Set<String>()
         let keys = leftovers.map(\.owner.displayString).filter { seen.insert($0.lowercased()).inserted }
-        return DeletedApp(id: group.id, displayName: displayName(for: leftovers, root: group.root, vendor: group.vendor),
+        return DeletedApp(id: group.id, displayName: group.title ?? displayName(for: leftovers, root: group.root, vendor: group.vendor),
                           ownerKeys: keys, leftovers: leftovers)
     }
 
@@ -204,7 +269,9 @@ public enum LeftoverGrouper {
             let normalized = CandidateExtractor.normalizeName(part)
             return normalized.count >= 3 && !normalized.allSatisfy(\.isNumber) && !genericNameComponents.contains(normalized)
         }
-        guard let chosen = parts.dropFirst().reversed().first(where: usable) else { return capitalized(vendor) }
+        // The app component (third part) names the app; deeper parts are usually features ("FocusIntents").
+        let appComponent = parts.count >= 3 && usable(parts[2]) ? parts[2] : nil
+        guard let chosen = appComponent ?? parts.dropFirst().reversed().first(where: usable) else { return capitalized(vendor) }
         if chosen != vendor, weakNameComponents.contains(CandidateExtractor.normalizeName(chosen)) {
             return "\(capitalized(vendor)) \(capitalized(chosen))"
         }

@@ -78,3 +78,67 @@ extension LeftoverGrouperTests {
         #expect(apps.first { $0.id == "vendor:com.macpaw" }?.displayName == "CleanMyMac4")
     }
 }
+
+/// Fewer, more meaningful sidebar rows.
+extension LeftoverGrouperTests {
+    @Test func plainNamesSharingAVendorWordMerge() throws {
+        let apps = LeftoverGrouper.group([
+            leftover(.name("google-cloud-tools-java"), confidence: .low),
+            leftover(.name("google-heartbeat-storage"), confidence: .low),
+            leftover(.name("Adobe-Hub-App"), confidence: .low),
+            leftover(.name("Adobe_CCXProcess.node"), .caches, confidence: .low),
+            leftover(.name("Vivaldi"), confidence: .medium),
+        ])
+        let google = try #require(apps.first { $0.displayName == "Google" })
+        #expect(google.leftovers.count == 2)
+        #expect(apps.first { $0.displayName == "Adobe" }?.leftovers.count == 2)
+        #expect(apps.contains { $0.displayName == "Vivaldi" })
+    }
+
+    @Test func vendorWordJoinsMatchingBundleGroup() {
+        let apps = LeftoverGrouper.group([
+            leftover(.bundleID("com.google.Drive"), confidence: .medium),
+            leftover(.name("google-heartbeat-storage"), confidence: .low),
+        ])
+        #expect(apps.count == 1)
+    }
+
+    @Test func genericLeadingWordsDoNotMerge() {
+        let apps = LeftoverGrouper.group([
+            leftover(.name("Shared Data"), confidence: .medium),
+            leftover(.name("Shared Cache"), .caches, confidence: .medium),
+        ])
+        #expect(apps.count == 2)
+    }
+
+    @Test func reviewSingletonsCollapseIntoUnattributed() throws {
+        let apps = LeftoverGrouper.group([
+            leftover(.name("Baseband"), .logs, confidence: .low),
+            leftover(.name("WebPush"), confidence: .low),
+            leftover(.name("plux"), .caches, confidence: .low),
+            leftover(.name("Opera"), confidence: .medium),
+            leftover(.bundleID("com.gone.App"), confidence: .high),
+        ])
+        let other = try #require(apps.first { $0.id == LeftoverGrouper.unattributedID })
+        #expect(other.leftovers.count == 3)
+        #expect(other.displayName == "Unattributed")
+        #expect(apps.count == 3)
+        #expect(apps.last?.id == LeftoverGrouper.unattributedID)  // always listed last
+    }
+
+    @Test func namedReviewItemsKeepTheirGroup() {
+        // A Review item whose app is known (from a hint) is still an app, not "unattributed".
+        let apps = LeftoverGrouper.group([leftover(.name("x-thing"), confidence: .low, hint: "Some App")])
+        #expect(apps.first?.displayName == "Some App")
+    }
+}
+
+extension LeftoverGrouperTests {
+    @Test func namesPreferTheAppComponent() {
+        #expect(LeftoverGrouper.nameFromKey("ru.keepcoder.Telegram.FocusIntents") == "Telegram")
+        #expect(LeftoverGrouper.nameFromKey("dev.orbstack.OrbStack.privhelper") == "OrbStack")
+        #expect(LeftoverGrouper.nameFromKey("com.spotify.client") == "Spotify")
+        #expect(LeftoverGrouper.nameFromKey("com.openai.chat") == "Openai Chat")
+        #expect(LeftoverGrouper.nameFromKey("jetbrains.iu.252") == "Jetbrains")
+    }
+}

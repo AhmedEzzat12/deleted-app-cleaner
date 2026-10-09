@@ -62,3 +62,11 @@ extension CandidateExtractorTests {
         #expect(CandidateExtractor.ownerKey(forName: "10237525771", kind: .caches) == nil)
     }
 }
+
+extension CandidateExtractorTests {
+    @Test func teamIDGluedToBundleID() {
+        // Adobe writes "JQ525L2MZDcom.adobe.JQ525.flags": team ID with no separating dot.
+        #expect(CandidateExtractor.ownerKey(forName: "JQ525L2MZDcom.adobe.JQ525.flags", kind: .groupContainers)
+            == .teamGroup(teamID: "JQ525L2MZD", rest: "com.adobe.JQ525.flags"))
+    }
+}

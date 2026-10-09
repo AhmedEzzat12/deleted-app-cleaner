@@ -74,7 +74,7 @@ public enum CandidateExtractor {
 
         // Team-prefixed and group-prefixed names appear in containers, script folders and App Group preference suites.
         if let team = teamPrefix(of: name) {
-            let rest = String(name.dropFirst(team.count + 1))
+            let rest = String(name.dropFirst(team.count).drop { $0 == "." })
             guard !rest.isEmpty else { return nil }
             return .teamGroup(teamID: team, rest: rest)
         }
@@ -121,7 +121,8 @@ public enum CandidateExtractor {
 
     /// Ten-character Apple team ID prefix (`UBF8T346G9.`), if present.
     static func teamPrefix(of name: String) -> String? {
-        guard let match = name.firstMatch(of: #/^([A-Z0-9]{10})\./#) else { return nil }
+        // "TEAMID.rest", or Adobe's glued "TEAMIDcom.vendor.rest".
+        guard let match = name.firstMatch(of: #/^([A-Z0-9]{10})(?:\.|(?=(?:com|org|net|io)\.))/#) else { return nil }
         let team = String(match.output.1)
         // Team IDs contain at least one digit; avoids treating e.g. "COMPANYNAME.x" as a team.
         return team.contains(where: \.isNumber) ? team : nil
