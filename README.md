@@ -11,17 +11,23 @@ backwards: it builds the set of everything still installed, then reports Library
 
 ## How it decides
 
-Every leftover gets a confidence level. Only **High** items are pre-checked.
+Every candidate is scored from independent evidence ([design](docs/superpowers/specs/2026-10-09-evidence-scoring-design.md)).
+Proof that something installed owns it hides it outright: a macOS component (names harvested from the system
+volume), the same code-signing team as an installed app, a container an installed app declares in its
+entitlements, or a Homebrew cask whose app is installed.
 
-| Level | Meaning |
-|---|---|
-| **High** | Launch job whose program no longer exists · installer receipt whose files are all gone · reverse-DNS ID (`com.foo.Bar`) with no installed app from that vendor |
-| **Medium** | Same vendor still has apps installed · plain-name folder (`Spotify`) matching nothing installed · group container of an unknown team |
-| **Low** | Anything name-based that was modified in the last 7 days (something may still use it) |
+Otherwise points add up — e.g. **+4** the app was seen installed on an earlier scan and is now gone, **+3** a launch
+job's program is missing, **+3** Homebrew lists the path as that app's leftover, **+2** InstallHistory shows it was
+installed, **+2** no installed app has its bundle ID, **+1** a folder name matches nothing; **−2** another app from the
+vendor is installed, **−3** it was modified in the last 30 days.
 
-"Installed" is deliberately generous: app bundles (walked recursively for helpers and extensions), Spotlight,
-running apps, loaded launchd jobs, code-signing team IDs, command-line tools and Homebrew packages. Apple
-components, third-party SDK storage (Amplitude, Segment, Bugsnag…) and system folders are never shown.
+| Score | Level | |
+|---|---|---|
+| 4+ | **High** | pre-checked |
+| 2–3 | **Medium** | shown, unchecked |
+| 1 | **Review** | hidden unless "Include Review" is selected |
+
+Hover a leftover's reason to see each signal and the total score.
 
 Scanned locations: `~/Library` Application Support, Caches, Logs, Preferences (+ByHost), Containers, Group
 Containers, Application Scripts, Saved Application State, HTTPStorages, WebKit, Cookies, LaunchAgents, crash
@@ -40,13 +46,21 @@ PrivilegedHelperTools; and installer receipts (`pkgutil`).
 
 ## Build & run
 
-Requires macOS 14+ and Swift 6 (Command Line Tools are enough — no Xcode).
+Runs on macOS 14 and later, including macOS 26 (Tahoe) and 27. Builds with Swift 6 and Command Line Tools alone —
+no Xcode; the build and tests are checked against both the macOS 26 and 27 SDKs:
+
+```bash
+scripts/test.sh --sdk /Library/Developer/CommandLineTools/SDKs/MacOSX26.sdk --build-path .build-sdk26
+```
+
+SwiftUI's `@State` is avoided on purpose: from the macOS 27 SDK it is a macro whose plugin ships only with Xcode.
 
 ```bash
 scripts/test.sh              # unit tests (Swift Testing)
 scripts/run.sh               # build a debug .app and launch it
 scripts/install.sh           # release build → ~/Applications/DeletedAppCleaner.app
 swift scripts/make-icon.swift  # regenerate Resources/AppIcon.icns
+swift scripts/update-cask-index.swift  # refresh Resources/cask-leftovers.json from Homebrew
 ```
 
 `DeletedAppCleaner --list` (the binary inside the app) prints a read-only scan without opening the UI.
