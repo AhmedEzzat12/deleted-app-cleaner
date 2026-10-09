@@ -41,7 +41,7 @@ struct ContentView: View {
     private var toolbar: some ToolbarContent {
         ToolbarItemGroup(placement: .primaryAction) {
             Picker("Show", selection: $model.minimumConfidence) {
-                Text("All").tag(Confidence.low)
+                Text("Include Review").tag(Confidence.low)
                 Text("Medium & High").tag(Confidence.medium)
                 Text("High Only").tag(Confidence.high)
             }
@@ -255,6 +255,7 @@ struct LeftoverRow: View {
                         .help(leftover.item.path)
                 }
                 Text(leftover.reason)
+                    .help(leftover.evidence.map(\.summary).joined(separator: "\n") + "\nScore \(leftover.score)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
@@ -412,9 +413,9 @@ struct ConfidenceBadge: View {
 
     private var help: String {
         switch confidence {
-        case .high: "High confidence: nothing installed owns this"
-        case .medium: "Medium confidence: review before cleaning"
-        case .low: "Low confidence: recently modified, may still be in use"
+        case .high: "High: strong evidence (score 4+) that the owning app is gone"
+        case .medium: "Medium: some evidence (score 2–3); check before cleaning"
+        case .low: "Review: weak evidence only (score 1); hidden by default"
         }
     }
 }

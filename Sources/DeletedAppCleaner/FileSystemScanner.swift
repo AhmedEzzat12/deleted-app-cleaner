@@ -42,15 +42,25 @@ struct FileSystemScanner: Sendable {
             let path = (location.path as NSString).appendingPathComponent(name)
             if let required = location.requiredExtensions, !required.contains((name as NSString).pathExtension) { return nil }
 
-            guard let attributes = try? fm.attributesOfItem(atPath: path) else { return nil }
-            let type = attributes[.type] as? FileAttributeType
-            let isSymlink = type == .typeSymbolicLink
-            if location.filesOnly, type == .typeDirectory { return nil }
+            // lstat, not attributesOfItem: the latter also reads extended attributes, which inside another app's
+            // data makes macOS stop the thread for an "access data from other apps" prompt.
+            var info = stat()
+            guard lstat(path, &info) == 0 else { return nil }
+            let format = info.st_mode & S_IFMT
+            let isSymlink = format == S_IFLNK
+            if location.filesOnly, format == S_IFDIR { return nil }
 
             var item = ScannedItem(path: path, kind: location.kind, scope: location.scope, isSymlink: isSymlink)
             if location.kind.isLaunchJob {
                 item.launchJob = Self.readLaunchJob(at: path)
                 item.displayNameHint = item.launchJob?.program.flatMap(Self.appName(inPath:))
+                // Who signed the program it runs: an installed app's team proves ownership.
+                if let job = item.launchJob, job.programExists, let program = job.program {
+                    item.signingTeamID = InstalledAppCollector.teamID(atPath: program)
+                }
+            }
+            if location.kind == .privilegedHelper, format == S_IFREG {
+                item.signingTeamID = InstalledAppCollector.teamID(atPath: path)
             }
             if location.kind == .containers || location.kind == .groupContainers {
                 item.declaredOwnerID = Self.containerOwner(at: path)
@@ -123,6 +133,9 @@ struct FileSystemScanner: Sendable {
 enum ReceiptInspector {
     /// Files sampled per package to decide whether anything it installed remains.
     static let sampleSize = 25
+    /// Where helper tools and launchd plists end up when a newer installer moves them.
+    static let relocationFolders = ["/Library/PrivilegedHelperTools", "/Library/LaunchDaemons", "/Library/LaunchAgents",
+                                    (NSHomeDirectory() as NSString).appendingPathComponent("Library/LaunchAgents")]
 
     static func receipts() -> [ScannedItem] {
         let list = Shell.run("/usr/sbin/pkgutil", ["--pkgs"], timeout: 30)
@@ -167,6 +180,25 @@ enum ReceiptInspector {
         let sample = stride(from: 0, to: all.count, by: step).prefix(sampleSize).map { all[$0] }
         let remaining = sample.filter { FileManager.default.fileExists(atPath: (base as NSString).appendingPathComponent($0)) }.count
         let appName = all.lazy.compactMap { FileSystemScanner.appName(inPath: "/" + $0) }.first
-        return (ReceiptInfo(packageID: id, filesChecked: sample.count, filesRemaining: remaining), appName)
+
+        // Outermost .app bundles the package installed. Self-updating apps replace their inner files, so whether
+        // the bundle still exists says more than the sample does.
+        var bundles: [String] = []
+        for file in all {
+            guard let range = file.range(of: ".app/") else { continue }
+            let bundle = (base as NSString).appendingPathComponent(String(file[..<range.lowerBound]) + ".app")
+            if !bundles.contains(bundle) { bundles.append(bundle) }
+        }
+        let bundlesRemaining = bundles.filter { FileManager.default.fileExists(atPath: $0) }.count
+        let staging = base.contains(".noindex") || base.contains("/Library/Caches/") || base.hasPrefix("/private/var/folders")
+            || base.hasPrefix("/var/folders") || base.hasPrefix("/tmp") || base.hasPrefix("/private/tmp")
+        let movedElsewhere = all.contains { file in
+            let name = (file as NSString).lastPathComponent
+            guard CandidateExtractor.isReverseDNS((name as NSString).deletingPathExtension), name.split(separator: ".").count >= 3 else { return false }
+            return relocationFolders.contains { FileManager.default.fileExists(atPath: ($0 as NSString).appendingPathComponent(name)) }
+        }
+        return (ReceiptInfo(packageID: id, filesChecked: sample.count, filesRemaining: remaining, appBundles: bundles,
+                            appBundlesRemaining: bundlesRemaining, installedToStagingLocation: staging,
+                            componentsFoundElsewhere: movedElsewhere), appName)
     }
 }

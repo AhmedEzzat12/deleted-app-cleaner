@@ -63,7 +63,8 @@ final class AppModel {
     var selectedAppID: DeletedApp.ID?
     /// Paths of leftovers checked for cleaning.
     var checked: Set<String> = []
-    var minimumConfidence: Confidence = .low
+    /// Review items (weak evidence only) are hidden until the user asks for them.
+    var minimumConfidence: Confidence = .medium
     var searchText = ""
     var permanentDelete = false
     /// Drives the clean confirmation dialog (kept here because @State needs an Xcode-only macro plugin).
@@ -143,23 +144,21 @@ final class AppModel {
 
         let home = self.home
         let running = Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
-        let safety = SafetyRules(ignoredKeys: ignoredKeys)
+        let ignored = ignoredKeys
         let relay = ProgressRelay(model: self)
 
         Task {
-            let (index, found) = await Task.detached(priority: .userInitiated) { () -> (InstalledAppIndex, [DeletedApp]) in
-                let index = InstalledAppCollector(home: home, runningBundleIDs: running).collect()
-                let matcher = OrphanMatcher(index: index, safety: safety, now: Date())
-                let found = await FileSystemScanner(home: home).scan(matcher: matcher) { message in
+            let result = await Task.detached(priority: .userInitiated) {
+                await ScanPipeline.run(home: home, runningBundleIDs: running, ignoredKeys: ignored, persist: true) { message in
                     Task { @MainActor in relay.report(message) }
                 }
-                return (index, found)
             }.value
+            let index = result.index, found = result.apps
 
             installedAppCount = index.appCount
             scannedAt = Date()
             apps = found
-            // Pre-check only High confidence items (spec §6).
+            // Pre-check only High confidence items (score ≥ 4).
             checked = Set(found.flatMap(\.leftovers).filter { $0.confidence == .high }.map(\.id))
             if selectedAppID == nil || !found.contains(where: { $0.id == selectedAppID }) {
                 selectedAppID = found.first?.id

@@ -23,9 +23,11 @@ enum Entry {
 enum DryRun {
     static func run(runningBundleIDs: Set<String>) async {
         let home = NSHomeDirectory()
-        let index = InstalledAppCollector(home: home, runningBundleIDs: runningBundleIDs).collect()
-        let matcher = OrphanMatcher(index: index, now: Date())
-        let apps = await FileSystemScanner(home: home).scan(matcher: matcher) { FileHandle.standardError.write(Data("\($0)\n".utf8)) }
+        let ignored = Set(UserDefaults(suiteName: AppStorage.bundleID)?.stringArray(forKey: "ignoredOwnerKeys") ?? [])
+        let result = await ScanPipeline.run(home: home, runningBundleIDs: runningBundleIDs, ignoredKeys: ignored, persist: false) {
+            FileHandle.standardError.write(Data("\($0)\n".utf8))
+        }
+        let index = result.index, apps = result.apps
         print("Installed bundles indexed: \(index.appCount)")
         print("Full Disk Access: \(PermissionChecker.hasFullDiskAccess(home: home))")
         print("Deleted apps: \(apps.count)\n")
@@ -34,7 +36,7 @@ enum DryRun {
             for leftover in app.leftovers {
                 let size = ByteCountFormatter.string(fromByteCount: leftover.item.size ?? 0, countStyle: .file)
                 print("   \(leftover.confidence.displayName.padding(toLength: 6, withPad: " ", startingAt: 0)) \(size.padding(toLength: 10, withPad: " ", startingAt: 0)) \((leftover.item.path as NSString).abbreviatingWithTildeInPath)")
-                print("          ↳ \(leftover.reason)")
+                for evidence in leftover.evidence { print("          \(evidence.summary)") }
             }
         }
     }

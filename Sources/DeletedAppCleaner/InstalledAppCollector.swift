@@ -24,7 +24,13 @@ struct InstalledAppCollector: Sendable {
     /// Directories inside a bundle that never contain nested bundles but can hold thousands of files.
     private static let skippedDirectories: Set<String> = ["Resources", "_CodeSignature", "Headers", "Modules", "PrivateHeaders", "node_modules", "_MASReceipt"]
 
-    func collect() -> InstalledAppIndex {
+    struct Collected: Sendable {
+        var index: InstalledAppIndex
+        /// Apps in the Applications folders, remembered between scans to notice deletions.
+        var snapshot: [SnapshotApp]
+    }
+
+    func collect() -> Collected {
         var topLevelPaths = Set<String>()
         for (root, depth) in appRoots {
             topLevelPaths.formUnion(findApps(in: root, maxDepth: depth))
@@ -32,16 +38,25 @@ struct InstalledAppCollector: Sendable {
         topLevelPaths.formUnion(spotlightApps())
 
         var apps: [InstalledApp] = []
+        var snapshot: [SnapshotApp] = []
         var extraIDs = runningBundleIDs
+        let applicationFolders = ["/Applications/", (home as NSString).appendingPathComponent("Applications") + "/"]
         // Drop apps nested inside other found apps; the tree walk covers them.
         let roots = topLevelPaths.filter { path in !topLevelPaths.contains { path.hasPrefix($0 + "/") } }
         for path in roots.sorted() {
-            let teamID = path.hasPrefix("/System/") ? nil : Self.teamID(atPath: path)
-            readBundleTree(at: path, teamID: teamID, apps: &apps, extraIDs: &extraIDs)
+            // System apps too: Apple apps declare containers outside com.apple (Shortcuts: group.is.workflow.my.app).
+            let signing = Self.signingInfo(atPath: path)
+            let first = apps.count
+            readBundleTree(at: path, signing: signing, apps: &apps, extraIDs: &extraIDs)
+            if apps.count > first, applicationFolders.contains(where: path.hasPrefix) {
+                let app = apps[first]
+                snapshot.append(SnapshotApp(bundleID: app.bundleID, name: app.name ?? app.bundleID, path: path))
+            }
         }
         extraIDs.formUnion(launchdLabels())
 
-        return InstalledAppIndex(apps: apps, extraBundleIDs: extraIDs, extraNames: commandAndPackageNames())
+        let index = InstalledAppIndex(apps: apps, extraBundleIDs: extraIDs, extraNames: commandAndPackageNames())
+        return Collected(index: index, snapshot: snapshot)
     }
 
     // MARK: - App discovery
@@ -73,8 +88,12 @@ struct InstalledAppCollector: Sendable {
 
     /// Reads a top-level bundle and every bundle nested anywhere inside it (helpers, login items, extensions,
     /// `Contents/Preferences/…app`), plus helper tool and embedded launchd plist names.
-    private func readBundleTree(at path: String, teamID: String?, apps: inout [InstalledApp], extraIDs: inout Set<String>) {
-        if let app = Self.readBundle(at: path, teamID: teamID) { apps.append(app) }
+    private func readBundleTree(at path: String, signing: SigningInfo, apps: inout [InstalledApp], extraIDs: inout Set<String>) {
+        let teamID = signing.teamID
+        if var app = Self.readBundle(at: path, teamID: teamID) {
+            app.claimedContainers = signing.containers
+            apps.append(app)
+        }
 
         let fm = FileManager.default
         guard let enumerator = fm.enumerator(at: URL(fileURLWithPath: path), includingPropertiesForKeys: [.isDirectoryKey],
@@ -112,14 +131,30 @@ struct InstalledAppCollector: Sendable {
         return nil
     }
 
-    static func teamID(atPath path: String) -> String? {
+    struct SigningInfo: Sendable {
+        var teamID: String?
+        /// App groups and iCloud containers the app is entitled to: containers it provably owns.
+        var containers: [String] = []
+    }
+
+    /// Team ID and container entitlements from the code signature (bundles or plain executables).
+    static func signingInfo(atPath path: String) -> SigningInfo {
         var staticCode: SecStaticCode?
         guard SecStaticCodeCreateWithPath(URL(fileURLWithPath: path) as CFURL, [], &staticCode) == errSecSuccess,
-              let staticCode else { return nil }
+              let staticCode else { return SigningInfo() }
         var info: CFDictionary?
-        guard SecCodeCopySigningInformation(staticCode, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
-              let dict = info as? [String: Any] else { return nil }
-        return dict[kSecCodeInfoTeamIdentifier as String] as? String
+        let flags = SecCSFlags(rawValue: kSecCSSigningInformation | kSecCSRequirementInformation)
+        guard SecCodeCopySigningInformation(staticCode, flags, &info) == errSecSuccess,
+              let dict = info as? [String: Any] else { return SigningInfo() }
+        let entitlements = dict[kSecCodeInfoEntitlementsDict as String] as? [String: Any] ?? [:]
+        let containers = ["com.apple.security.application-groups", "com.apple.developer.icloud-container-identifiers",
+                          "com.apple.developer.ubiquity-container-identifiers"]
+            .flatMap { entitlements[$0] as? [String] ?? [] }
+        return SigningInfo(teamID: dict[kSecCodeInfoTeamIdentifier as String] as? String, containers: containers)
+    }
+
+    static func teamID(atPath path: String) -> String? {
+        signingInfo(atPath: path).teamID
     }
 
     // MARK: - Other signals

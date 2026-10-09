@@ -31,11 +31,12 @@ struct DeletionService: Sendable {
             }
             // Re-check the disk: the scan may be minutes old.
             if leftover.item.kind != .packageReceipt {
-                guard let attributes = try? fm.attributesOfItem(atPath: path) else {
+                var info = stat()  // lstat: no extended-attribute reads, so no privacy prompt stalls the clean
+                guard lstat(path, &info) == 0 else {
                     outcome.removed.append(path)  // already gone; nothing to do
                     continue
                 }
-                if attributes[.type] as? FileAttributeType == .typeSymbolicLink {
+                if info.st_mode & S_IFMT == S_IFLNK {
                     outcome.failures.append(.init(path: path, message: "Skipped: it became a symbolic link after the scan"))
                     continue
                 }
