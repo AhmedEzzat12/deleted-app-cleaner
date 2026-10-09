@@ -1,97 +1,155 @@
 import Foundation
 
-/// Decides whether a scanned item is orphaned, and how sure we are. See the spec §6 for the rule table.
+/// Decides whether a scanned item is a leftover by adding up evidence for and against it.
+///
+/// Proof of ownership by something installed (a signature, an entitlement, a Homebrew cask, an installed bundle ID)
+/// ends the evaluation: the item is not shown. Otherwise each signal scores points (see `Evidence.Kind.points`) and
+/// the total sets the confidence. Absence alone ("nothing installed is named this") is weak (+1) and only reaches
+/// the default view when something else corroborates it.
 public struct OrphanMatcher: Sendable {
     public var index: InstalledAppIndex
     public var safety: SafetyRules
+    public var sources: EvidenceSources
     public var now: Date
-    /// Name-based leftovers modified more recently than this are downgraded to `.low`.
+    /// Name-based leftovers modified more recently than this count against being a leftover.
     public var recentActivityWindow: TimeInterval
 
-    public static let defaultRecentActivityWindow: TimeInterval = 7 * 24 * 60 * 60
-    /// Receipts listing fewer files than this are too thin to be High confidence.
+    public static let defaultRecentActivityWindow: TimeInterval = 30 * 24 * 60 * 60
+    /// Receipts listing fewer files than this are too thin to count fully.
     static let minimumReceiptSample = 3
 
-    public init(index: InstalledAppIndex, safety: SafetyRules = SafetyRules(), now: Date = Date(),
-                recentActivityWindow: TimeInterval = OrphanMatcher.defaultRecentActivityWindow) {
+    public init(index: InstalledAppIndex, safety: SafetyRules = SafetyRules(), sources: EvidenceSources = EvidenceSources(),
+                now: Date = Date(), recentActivityWindow: TimeInterval = OrphanMatcher.defaultRecentActivityWindow) {
         self.index = index
         self.safety = safety
+        self.sources = sources
         self.now = now
         self.recentActivityWindow = recentActivityWindow
     }
 
     public func evaluate(_ item: ScannedItem) -> Leftover? {
         guard let owner = CandidateExtractor.ownerKey(for: item) else { return nil }
-        guard !safety.isExcluded(item, owner: owner) else { return nil }
+        guard !safety.isExcluded(item, owner: owner), !isProvablyOwned(item) else { return nil }
 
-        // Launch jobs and receipts carry direct evidence; judge them on it.
-        if let job = item.launchJob, job.associatedBundleIDs.contains(where: { index.isInstalled(bundleID: $0) }) {
-            return nil
-        }
+        // Casks that don't say which app they install can't be checked against what's installed: ignore them.
+        let casks = sources.casks.casks(for: item).filter(\.hasIdentity)
+        if casks.contains(where: { CaskIndex.isInstalled($0, index: index) }) { return nil }
+
+        var evidence: [Evidence] = []
+        var item = item
+
+        // Direct evidence from launch jobs and receipts.
         if item.kind.isLaunchJob, let job = item.launchJob, let program = job.program {
-            // A program on an external volume or in a privacy-protected folder can merely look missing.
-            if !job.programExists, !Self.isUnreliableLocation(program) {
-                let reason = "Launch job runs \(program), which no longer exists"
-                if ownerVerdict(owner) == nil || isOwnerVendorInstalled(owner) {
-                    return Leftover(item: item, owner: owner, confidence: .medium, reason: reason + ", but its vendor still has apps installed")
-                }
-                return Leftover(item: item, owner: owner, confidence: .high, reason: reason)
+            if job.programExists {
+                // A live program elsewhere (Homebrew service, CLI) means the job is in use. Helper tools are the
+                // exception: they outlive their app, so their owner decides.
+                if !program.hasPrefix("/Library/PrivilegedHelperTools/") { return nil }
+            } else if Self.isUnreliableLocation(program) {
+                evidence.append(Evidence(.unverifiableProgram, "Runs \(program), on a drive or folder that couldn't be checked"))
+            } else {
+                evidence.append(Evidence(.launchProgramMissing, "Runs \(program), which no longer exists"))
             }
-            if !job.programExists {
-                // Can't tell whether the program is gone: let the owner rules decide.
-                guard var (confidence, reason) = ownerVerdict(owner) else { return nil }
-                confidence = min(confidence, .medium)
-                reason += " (its program is on a drive or folder that couldn't be checked)"
-                return Leftover(item: item, owner: owner, confidence: confidence, reason: reason)
-            }
-            // A live program elsewhere (Homebrew service, CLI) means the job is in use. Helper tools are the
-            // exception: they outlive their app, so fall through to owner matching.
-            if !program.hasPrefix("/Library/PrivilegedHelperTools/") { return nil }
         }
-
         if item.kind == .packageReceipt {
-            guard let receipt = item.receipt, receipt.filesChecked > 0, receipt.filesRemaining == 0,
-                  !index.isInstalled(bundleID: receipt.packageID) else { return nil }
-            let reason = "None of the \(receipt.filesChecked) checked files this package installed remain"
-            // Script-only packages install a file or two that are removed by design; a live vendor may still own them.
-            if receipt.filesChecked < Self.minimumReceiptSample {
-                return Leftover(item: item, owner: owner, confidence: .medium, reason: reason + " (small package)")
-            }
-            if index.hasInstalledApps(fromVendorOf: receipt.packageID), let vendor = InstalledAppIndex.vendor(of: receipt.packageID) {
-                return Leftover(item: item, owner: owner, confidence: .medium, reason: reason + ", but other \(vendor) apps are installed")
-            }
-            return Leftover(item: item, owner: owner, confidence: .high, reason: reason)
+            guard let receiptEvidence = receiptEvidence(item.receipt) else { return nil }
+            evidence.append(receiptEvidence)
         }
 
-        guard var (confidence, reason) = ownerVerdict(owner) else { return nil }
+        // Who owns it, and is that owner installed?
+        guard let ownerEvidence = ownerEvidence(owner, hasDirectEvidence: !evidence.isEmpty) else { return nil }
+        evidence += ownerEvidence
 
-        if let modified = item.lastModified, now.timeIntervalSince(modified) < recentActivityWindow {
-            confidence = .low
-            reason += ", but it was modified \(Self.relativeDays(from: modified, to: now)), so something may still use it"
+        // Positive evidence the owner existed.
+        var hint: String?
+        let deleted = sources.deletionLog.record(for: owner)
+        if let deleted {
+            evidence.append(Evidence(.confirmedDeleted, "\(deleted.name) was installed at \(deleted.path) and was gone by \(Self.dayString(deleted.noticedOn))"))
+            hint = deleted.name
         }
-        return Leftover(item: item, owner: owner, confidence: confidence, reason: reason)
+        let history = item.receipt.flatMap { sources.installHistory.record(forPackageID: $0.packageID) }
+            ?? sources.installHistory.record(for: owner)
+        if let history, !history.identifiers.contains(where: { index.isInstalled(bundleID: $0) }) {
+            evidence.append(Evidence(.previouslyInstalled, "\(history.displayName) was installed \(history.sourceDescription) on \(Self.dayString(history.date))"))
+            hint = hint ?? history.displayName
+        }
+        if let cask = casks.first {
+            evidence.append(Evidence(.caskLeftover, "Homebrew lists this as a leftover of \(cask.name)"))
+            hint = hint ?? cask.name
+        }
+
+        // Recent activity argues against, unless we watched the app go (then recent data is expected).
+        if deleted == nil, !item.kind.isLaunchJob, item.kind != .packageReceipt,
+           let modified = item.lastModified, now.timeIntervalSince(modified) < recentActivityWindow {
+            evidence.append(Evidence(.recentlyModified, "Modified \(Self.relativeDays(from: modified, to: now)); something may still use it"))
+        }
+
+        let score = evidence.reduce(0) { $0 + $1.points }
+        guard let confidence = Evidence.confidence(forScore: score) else { return nil }
+        evidence.sort { abs($0.points) > abs($1.points) }
+        if item.displayNameHint == nil { item.displayNameHint = hint }
+        return Leftover(item: item, owner: owner, confidence: confidence,
+                        reason: evidence.map(\.summary).joined(separator: " · "), evidence: evidence)
     }
 
-    /// Name-based verdict, or `nil` when the owner is installed.
-    func ownerVerdict(_ owner: OwnerKey) -> (Confidence, String)? {
+    /// Ownership proofs that override any amount of evidence.
+    func isProvablyOwned(_ item: ScannedItem) -> Bool {
+        if let job = item.launchJob, job.associatedBundleIDs.contains(where: { index.isInstalled(bundleID: $0) }) { return true }
+        // Same signing team as an installed app: helpers and launch-job programs can't fake this.
+        if let team = item.signingTeamID, index.hasTeam(team) { return true }
+        // Containers an installed app declares in its entitlements.
+        if [.groupContainers, .applicationScripts, .containers].contains(item.kind) {
+            if index.isClaimedContainer(item.name) { return true }
+            if let declared = item.declaredOwnerID, index.isClaimedContainer(declared) || index.isInstalled(bundleID: declared) { return true }
+        }
+        return false
+    }
+
+    func receiptEvidence(_ receipt: ReceiptInfo?) -> Evidence? {
+        guard let receipt, !receipt.installedToStagingLocation, !receipt.componentsFoundElsewhere,
+              !index.isInstalled(bundleID: receipt.packageID) else { return nil }
+        if !receipt.appBundles.isEmpty {
+            // Gone from where the package put it, but maybe moved: an installed app of the same name counts.
+            let names = receipt.appBundles.map { (($0 as NSString).lastPathComponent as NSString).deletingPathExtension }
+            guard receipt.appBundlesRemaining == 0, !names.contains(where: index.hasInstalledApp(named:)) else { return nil }
+            let apps = receipt.appBundles.map { ($0 as NSString).lastPathComponent }.joined(separator: ", ")
+            return Evidence(.receiptAppGone, "Installed \(apps), which is gone")
+        }
+        guard receipt.filesChecked > 0, receipt.filesRemaining == 0 else { return nil }
+        if receipt.filesChecked < Self.minimumReceiptSample {
+            return Evidence(.smallReceiptFilesGone, "None of the \(receipt.filesChecked) files this small package installed remain")
+        }
+        return Evidence(.receiptFilesGone, "None of the \(receipt.filesChecked) checked files this package installed remain")
+    }
+
+    /// Evidence about the owner, or `nil` when the owner is installed (and nothing more direct says otherwise).
+    func ownerEvidence(_ owner: OwnerKey, hasDirectEvidence: Bool) -> [Evidence]? {
         switch owner {
         case .bundleID(let id):
-            if index.isInstalled(bundleID: id) { return nil }
-            if index.hasInstalledApps(fromVendorOf: id), let vendor = InstalledAppIndex.vendor(of: id) {
-                return (.medium, "No installed app has the ID \(id), but other \(vendor) apps are installed")
+            let vendor = InstalledAppIndex.vendor(of: id) ?? id
+            if index.isInstalled(bundleID: id) {
+                // A broken launch job of an installed app is still worth a look, nothing more.
+                return hasDirectEvidence ? [Evidence(.vendorInstalled, "\(id) itself is installed")] : nil
             }
-            return (.high, "No installed app has the ID \(id)")
+            var evidence = [Evidence(.ownerNotInstalled, "No installed app has the ID \(id)")]
+            if index.hasInstalledApps(fromVendorOf: id) {
+                evidence.append(Evidence(.vendorInstalled, "Other \(vendor) apps are installed and may share it"))
+            }
+            return evidence
 
         case .teamGroup(let team, let rest):
-            if index.hasTeam(team) { return nil }
             let restID = rest.hasPrefix("group.") ? String(rest.dropFirst("group.".count)) : rest
+            if index.hasTeam(team) { return nil }
             if CandidateExtractor.isReverseDNS(restID), index.isInstalled(bundleID: restID) { return nil }
             if index.matchesName(restID) { return nil }
-            return (.medium, "No installed app is signed by team \(team)")
+            return [Evidence(.unknownTeam, "No installed app is signed by team \(team)")]
 
         case .name(let name):
             if index.matchesName(name) { return nil }
-            return (.medium, "No installed app or tool is named “\(name)”")
+            if let app = index.installedApp(prefixing: name) {
+                return [Evidence(.nameUnmatched, "No installed app or tool is named “\(name)”"),
+                        Evidence(.namePrefixOfInstalledApp, "Its name starts with the installed app \(app)")]
+            }
+            return [Evidence(.nameUnmatched, "No installed app or tool is named “\(name)”")]
         }
     }
 
@@ -102,14 +160,6 @@ public struct OrphanMatcher: Sendable {
         return path.hasPrefix("/Users/") && protectedFolders.contains { path.contains($0) }
     }
 
-    private func isOwnerVendorInstalled(_ owner: OwnerKey) -> Bool {
-        switch owner {
-        case .bundleID(let id): index.hasInstalledApps(fromVendorOf: id)
-        case .teamGroup(let team, _): index.hasTeam(team)
-        case .name: false
-        }
-    }
-
     static func relativeDays(from date: Date, to now: Date) -> String {
         let days = Int(now.timeIntervalSince(date) / 86_400)
         switch days {
@@ -117,5 +167,9 @@ public struct OrphanMatcher: Sendable {
         case 1: return "yesterday"
         default: return "\(days) days ago"
         }
+    }
+
+    static func dayString(_ date: Date) -> String {
+        date.formatted(.dateTime.year().month(.abbreviated).day())
     }
 }

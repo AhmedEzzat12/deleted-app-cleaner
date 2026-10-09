@@ -4,9 +4,13 @@ import Foundation
 public struct SafetyRules: Sendable {
     /// Owner keys (display strings, compared case-insensitively) the user chose to always ignore.
     public var ignoredKeys: Set<String>
+    /// Normalized names of everything on the sealed system volume (frameworks, daemons, tools, launchd jobs),
+    /// harvested per macOS build. Plain-name folders in this set belong to macOS.
+    public var systemVocabulary: Set<String>
 
-    public init(ignoredKeys: Set<String> = []) {
+    public init(ignoredKeys: Set<String> = [], systemVocabulary: Set<String> = []) {
         self.ignoredKeys = Set(ignoredKeys.map { $0.lowercased() })
+        self.systemVocabulary = systemVocabulary
     }
 
     /// macOS system folders that look like app data but belong to the OS (normalized names).
@@ -65,6 +69,7 @@ public struct SafetyRules: Sendable {
         case .name(let name):
             let normalized = CandidateExtractor.normalizeName(name)
             return Self.isNonAppIdentifier(name)
+                || systemVocabulary.contains(normalized)
                 || Self.systemNames.contains(normalized)
                 || Self.toolNames.contains(normalized)
                 || Self.systemNamePrefixes.contains { normalized.hasPrefix($0) }
@@ -78,8 +83,10 @@ public struct SafetyRules: Sendable {
 
     static func isAppleIdentifier(_ id: String) -> Bool {
         // Covers com.apple.x, group.com.apple.x, systemgroup.com.apple.x, groups.com.apple.x.
+        // Also Apple's own developer apps (`developer.apple.wwdc`).
         let lowered = id.lowercased()
         return lowered == "com.apple" || lowered.hasPrefix("com.apple.") || lowered.hasPrefix("apple.")
             || lowered.contains(".com.apple.") || lowered.hasSuffix(".com.apple")
+            || lowered.hasPrefix("developer.apple.") || lowered.contains(".developer.apple.")
     }
 }

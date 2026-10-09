@@ -20,9 +20,11 @@ struct OrphanMatcherTests {
         ScannedItem(path: "\(home)/X/\(name)", kind: kind, scope: .user, lastModified: modified)
     }
 
-    @Test func unknownBundleIDIsHigh() throws {
+    @Test func unknownBundleIDAloneIsMedium() throws {
+        // Absence of an installed owner is +2: worth showing, not worth pre-checking without corroboration.
         let leftover = try #require(matcher.evaluate(item("com.spotify.client")))
-        #expect(leftover.confidence == .high)
+        #expect(leftover.confidence == .medium)
+        #expect(leftover.score == 2)
     }
 
     @Test func installedBundleIDIsNotReported() {
@@ -30,27 +32,25 @@ struct OrphanMatcherTests {
         #expect(matcher.evaluate(item("com.google.Chrome.helper.plist", .preferences)) == nil)
     }
 
-    @Test func sameVendorIsMedium() throws {
-        let leftover = try #require(matcher.evaluate(item("com.google.Drive")))
-        #expect(leftover.confidence == .medium)
+    @Test func sameVendorCancelsOut() {
+        // +2 not installed, −2 vendor still installed: nothing left to show.
+        #expect(matcher.evaluate(item("com.google.Drive")) == nil)
     }
 
-    @Test func plainNameIsMedium() throws {
-        #expect(try #require(matcher.evaluate(item("Spotify"))).confidence == .medium)
+    @Test func plainNameAloneIsReview() throws {
+        #expect(try #require(matcher.evaluate(item("Spotify"))).confidence == .low)
         #expect(matcher.evaluate(item("Google")) == nil)
     }
 
     @Test func teamGroups() throws {
         #expect(matcher.evaluate(item("EQHXZ8M8AV.com.google.keystone", .groupContainers)) == nil)
-        #expect(try #require(matcher.evaluate(item("UBF8T346G9.Office", .groupContainers))).confidence == .medium)
+        #expect(try #require(matcher.evaluate(item("UBF8T346G9.Office", .groupContainers))).confidence == .low)
     }
 
-    @Test func recentModificationDowngradesToLow() throws {
-        let recent = try #require(matcher.evaluate(item("com.spotify.client", modified: now.addingTimeInterval(-2 * 86_400))))
-        #expect(recent.confidence == .low)
-        #expect(recent.reason.contains("2 days ago"))
-        let old = try #require(matcher.evaluate(item("com.spotify.client", modified: now.addingTimeInterval(-30 * 86_400))))
-        #expect(old.confidence == .high)
+    @Test func recentModificationHidesWeakEvidence() throws {
+        #expect(matcher.evaluate(item("com.spotify.client", modified: now.addingTimeInterval(-2 * 86_400))) == nil)
+        let old = try #require(matcher.evaluate(item("com.spotify.client", modified: now.addingTimeInterval(-45 * 86_400))))
+        #expect(old.confidence == .medium)
     }
 
     @Test func safetyExclusions() {
@@ -82,7 +82,7 @@ struct OrphanMatcherTests {
     @Test func launchDaemonForLeftoverHelperToolFallsThroughToOwner() throws {
         var job = item("com.foo.helper.plist", .launchDaemon)
         job.launchJob = LaunchJobInfo(label: "com.foo.helper", program: "/Library/PrivilegedHelperTools/com.foo.helper", programExists: true)
-        #expect(try #require(matcher.evaluate(job)).confidence == .high)
+        #expect(try #require(matcher.evaluate(job)).confidence == .medium)
     }
 
     @Test func receipts() throws {

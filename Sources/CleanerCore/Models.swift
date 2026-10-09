@@ -58,7 +58,7 @@ public enum Confidence: Int, Sendable, Hashable, Comparable, CaseIterable, Codab
 
     public var displayName: String {
         switch self {
-        case .low: "Low"
+        case .low: "Review"
         case .medium: "Medium"
         case .high: "High"
         }
@@ -89,11 +89,26 @@ public struct ReceiptInfo: Sendable, Hashable {
     public var filesChecked: Int
     /// How many of the checked files still exist.
     public var filesRemaining: Int
+    /// Absolute paths of the top-level `.app` bundles the package installed. Judged instead of sampled files when
+    /// present: self-updating apps replace their inner files, so a sample goes stale while the app is still there.
+    public var appBundles: [String]
+    public var appBundlesRemaining: Int
+    /// The package was installed into a temporary staging folder (e.g. Microsoft AutoUpdate's `Clones.noindex`)
+    /// and moved afterwards, so its recorded paths say nothing about whether the app is still there.
+    public var installedToStagingLocation: Bool
+    /// A bundle-ID-named file the package installed (helper tool, launchd plist) now exists in a standard helper or
+    /// launchd folder: the software moved rather than disappeared.
+    public var componentsFoundElsewhere: Bool
 
-    public init(packageID: String, filesChecked: Int, filesRemaining: Int) {
+    public init(packageID: String, filesChecked: Int, filesRemaining: Int, appBundles: [String] = [], appBundlesRemaining: Int = 0,
+                installedToStagingLocation: Bool = false, componentsFoundElsewhere: Bool = false) {
         self.packageID = packageID
         self.filesChecked = filesChecked
         self.filesRemaining = filesRemaining
+        self.appBundles = appBundles
+        self.appBundlesRemaining = appBundlesRemaining
+        self.installedToStagingLocation = installedToStagingLocation
+        self.componentsFoundElsewhere = componentsFoundElsewhere
     }
 }
 
@@ -113,6 +128,8 @@ public struct ScannedItem: Sendable, Hashable {
     public var declaredOwnerID: String?
     public var launchJob: LaunchJobInfo?
     public var receipt: ReceiptInfo?
+    /// Code-signing team of the item itself (helper tools) or of the program its launch job runs.
+    public var signingTeamID: String?
 
     public init(
         path: String,
@@ -124,7 +141,8 @@ public struct ScannedItem: Sendable, Hashable {
         displayNameHint: String? = nil,
         declaredOwnerID: String? = nil,
         launchJob: LaunchJobInfo? = nil,
-        receipt: ReceiptInfo? = nil
+        receipt: ReceiptInfo? = nil,
+        signingTeamID: String? = nil
     ) {
         self.path = path
         self.kind = kind
@@ -136,6 +154,7 @@ public struct ScannedItem: Sendable, Hashable {
         self.declaredOwnerID = declaredOwnerID
         self.launchJob = launchJob
         self.receipt = receipt
+        self.signingTeamID = signingTeamID
     }
 
     public var name: String { (path as NSString).lastPathComponent }
@@ -147,14 +166,18 @@ public struct Leftover: Sendable, Hashable, Identifiable {
     public var owner: OwnerKey
     public var confidence: Confidence
     public var reason: String
+    /// Signals behind the confidence, strongest first.
+    public var evidence: [Evidence]
 
     public var id: String { item.path }
+    public var score: Int { evidence.reduce(0) { $0 + $1.points } }
 
-    public init(item: ScannedItem, owner: OwnerKey, confidence: Confidence, reason: String) {
+    public init(item: ScannedItem, owner: OwnerKey, confidence: Confidence, reason: String, evidence: [Evidence] = []) {
         self.item = item
         self.owner = owner
         self.confidence = confidence
         self.reason = reason
+        self.evidence = evidence
     }
 }
 

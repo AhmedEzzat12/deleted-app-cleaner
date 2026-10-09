@@ -132,21 +132,19 @@ struct SafetyReviewTests {
         return item
     }
 
-    @Test func missingProgramOnExternalVolumeIsNotHigh() {
-        // Unplugged drive: the program only looks missing. Owner rules decide instead (not installed → High is
-        // still possible, so use an installed-vendor label to show the fallback happened).
-        let result = matcher.evaluate(job(label: "com.vendor.backup", program: "/Volumes/Backup/run.sh"))
-        #expect(result?.confidence == .medium)
+    @Test func missingProgramOnExternalVolumeIsNotEvidence() {
+        // Unplugged drive: the program only looks missing, so it scores nothing and the vendor rule cancels the rest.
+        #expect(matcher.evaluate(job(label: "com.vendor.backup", program: "/Volumes/Backup/run.sh")) == nil)
+        #expect(matcher.evaluate(job(label: "com.gone.backup", program: "/Volumes/Backup/run.sh"))?.confidence == .medium)
     }
 
-    @Test func missingProgramInProtectedUserFolderIsNotHigh() {
-        let result = matcher.evaluate(job(label: "com.vendor.sync", program: "/Users/test/Documents/scripts/sync.sh"))
-        #expect(result?.confidence == .medium)
+    @Test func missingProgramInProtectedUserFolderIsNotEvidence() {
+        #expect(matcher.evaluate(job(label: "com.vendor.sync", program: "/Users/test/Documents/scripts/sync.sh")) == nil)
     }
 
-    @Test func missingProgramWhoseOwnerIsInstalledIsMedium() throws {
+    @Test func missingProgramWhoseOwnerIsInstalledIsReview() throws {
         let result = try #require(matcher.evaluate(job(label: "com.vendor.App.helper", program: "/Applications/Old.app/Contents/MacOS/helper")))
-        #expect(result.confidence == .medium)
+        #expect(result.confidence == .low)
     }
 
     @Test func missingProgramOfUnknownOwnerStaysHigh() throws {

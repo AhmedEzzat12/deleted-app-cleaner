@@ -8,15 +8,18 @@ public struct InstalledApp: Sendable, Hashable {
     public var executableName: String?
     public var teamID: String?
     public var path: String
+    /// App group and iCloud container identifiers from the app's entitlements: containers it provably owns.
+    public var claimedContainers: [String]
 
     public init(bundleID: String, name: String?, otherNames: [String] = [], executableName: String? = nil,
-                teamID: String? = nil, path: String) {
+                teamID: String? = nil, path: String, claimedContainers: [String] = []) {
         self.bundleID = bundleID
         self.name = name
         self.otherNames = otherNames
         self.executableName = executableName
         self.teamID = teamID
         self.path = path
+        self.claimedContainers = claimedContainers
     }
 }
 
@@ -32,8 +35,15 @@ public struct InstalledAppIndex: Sendable {
     let teamIDs: Set<String>
     /// Normalized whole names, name words, bundle-ID components and extra (CLI/Homebrew) names.
     let nameKeys: Set<String>
+    /// Normalized whole app names → original spelling, for exact and prefix lookups.
+    let appNames: [String: String]
+    /// Lowercased container names claimed by installed apps' entitlements.
+    let claimedContainers: Set<String>
 
     public let appCount: Int
+
+    /// Shortest app name used for prefix matching; shorter names match too much ("Arc", "Zed").
+    static let minimumPrefixLength = 5
 
     /// Bundle-ID components too generic to identify an app by name.
     static let genericComponents: Set<String> = [
@@ -50,6 +60,8 @@ public struct InstalledAppIndex: Sendable {
         var vendors = Set<String>()
         var teams = Set<String>()
         var names = Set<String>()
+        var appNames: [String: String] = [:]
+        var claimed = Set<String>()
 
         func addBundleID(_ raw: String) {
             let id = raw.lowercased()
@@ -79,6 +91,11 @@ public struct InstalledAppIndex: Sendable {
 
         for app in apps {
             addBundleID(app.bundleID)
+            for name in [app.name].compactMap({ $0 }) + app.otherNames {
+                let key = CandidateExtractor.normalizeName(name)
+                if !key.isEmpty, appNames[key] == nil { appNames[key] = name }
+            }
+            claimed.formUnion(app.claimedContainers.map { $0.lowercased() })
             addName(app.name)
             app.otherNames.forEach { addName($0) }
             addName(app.executableName)
@@ -92,6 +109,8 @@ public struct InstalledAppIndex: Sendable {
         self.vendors = vendors
         self.teamIDs = teams
         self.nameKeys = names
+        self.appNames = appNames
+        self.claimedContainers = claimed
         self.appCount = apps.count
     }
 
@@ -129,6 +148,26 @@ public struct InstalledAppIndex: Sendable {
         if nameKeys.contains(whole) { return true }
         let words = Self.words(name).filter { $0.count >= 3 }
         return !words.isEmpty && words.allSatisfy(nameKeys.contains)
+    }
+
+    /// An installed app whose whole name equals `name` ("Postman" for `Postman.app`).
+    public func hasInstalledApp(named name: String) -> Bool {
+        appNames[CandidateExtractor.normalizeName(name)] != nil
+    }
+
+    /// The installed app whose name `name` starts with ("Zoom.us" for "ZoomChat"), if that name is long enough.
+    public func installedApp(prefixing name: String) -> String? {
+        let key = CandidateExtractor.normalizeName(name)
+        guard key.count > Self.minimumPrefixLength else { return nil }
+        return appNames.first { $0.key.count >= Self.minimumPrefixLength && key.hasPrefix($0.key) }?.value
+    }
+
+    /// True when an installed app's entitlements name this container (`group.com.foo`, `TEAM.com.foo.shared`).
+    public func isClaimedContainer(_ name: String) -> Bool {
+        let lowered = name.lowercased()
+        if claimedContainers.contains(lowered) { return true }
+        // Script folders and containers sometimes drop the `group.` prefix the entitlement carries.
+        return claimedContainers.contains("group." + lowered)
     }
 
     static func vendor(of key: String) -> String? {
