@@ -61,7 +61,7 @@ public struct OrphanMatcher: Sendable {
 
         // Positive evidence the owner existed.
         var hint: String?
-        let deleted = sources.deletionLog.record(for: owner)
+        let deleted = sources.deletionLog.record(for: item, owner: owner)
         if let deleted {
             evidence.append(Evidence(.confirmedDeleted, "\(deleted.name) was installed at \(deleted.path) and was gone by \(Self.dayString(deleted.noticedOn))"))
             hint = deleted.name

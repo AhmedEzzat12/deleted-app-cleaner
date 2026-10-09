@@ -96,11 +96,17 @@ public struct SnapshotApp: Sendable, Hashable, Codable {
     public var bundleID: String
     public var name: String
     public var path: String
+    /// Signing team and entitled containers: what the app owned, kept so its leftovers can be recognized
+    /// after it is gone. Optional so snapshots from older versions still decode.
+    public var teamID: String?
+    public var containers: [String]?
 
-    public init(bundleID: String, name: String, path: String) {
+    public init(bundleID: String, name: String, path: String, teamID: String? = nil, containers: [String]? = nil) {
         self.bundleID = bundleID
         self.name = name
         self.path = path
+        self.teamID = teamID
+        self.containers = containers
     }
 }
 
@@ -111,12 +117,28 @@ public struct DeletedAppRecord: Sendable, Hashable, Codable {
     public var path: String
     /// First scan that found it missing.
     public var noticedOn: Date
+    public var teamID: String?
+    public var containers: [String]?
 
-    public init(bundleID: String, name: String, path: String, noticedOn: Date) {
+    public init(bundleID: String, name: String, path: String, noticedOn: Date, teamID: String? = nil, containers: [String]? = nil) {
         self.bundleID = bundleID
         self.name = name
         self.path = path
         self.noticedOn = noticedOn
+        self.teamID = teamID
+        self.containers = containers
+    }
+
+    /// The record's app provably owned `item`: one of its entitled containers, or signed by its team.
+    func owns(_ item: ScannedItem) -> Bool {
+        if let team = teamID?.uppercased() {
+            if item.signingTeamID?.uppercased() == team { return true }
+            if case .teamGroup(let itemTeam, _)? = CandidateExtractor.ownerKey(for: item), itemTeam.uppercased() == team { return true }
+        }
+        let owned = Set((containers ?? []).map { $0.lowercased() })
+        let name = item.name.lowercased()
+        return owned.contains(name) || owned.contains("group." + name)
+            || item.declaredOwnerID.map { owned.contains($0.lowercased()) } == true
     }
 }
 
@@ -125,6 +147,11 @@ public struct DeletionLog: Sendable, Codable {
 
     public init(records: [DeletedAppRecord]) {
         self.records = records
+    }
+
+    /// The vanished app that owned `item`: by what it owned (containers, team), then by bundle ID or name.
+    public func record(for item: ScannedItem, owner: OwnerKey) -> DeletedAppRecord? {
+        records.first { $0.owns(item) } ?? record(for: owner)
     }
 
     public func record(for owner: OwnerKey) -> DeletedAppRecord? {
@@ -145,7 +172,8 @@ public struct DeletionLog: Sendable, Codable {
         let known = Set(records.map { $0.bundleID.lowercased() })
         for app in previous where !app.path.hasPrefix("/Volumes/") && !index.isInstalled(bundleID: app.bundleID)
             && !known.contains(app.bundleID.lowercased()) {
-            records.append(DeletedAppRecord(bundleID: app.bundleID, name: app.name, path: app.path, noticedOn: now))
+            records.append(DeletedAppRecord(bundleID: app.bundleID, name: app.name, path: app.path, noticedOn: now,
+                                            teamID: app.teamID, containers: app.containers))
         }
         return DeletionLog(records: records)
     }

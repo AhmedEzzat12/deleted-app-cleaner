@@ -193,3 +193,42 @@ extension EvidenceScoringTests {
         #expect(matcher().evaluate(receipt) == nil)
     }
 }
+
+/// The deletion log remembers what each vanished app owned, not just its bundle ID.
+extension EvidenceScoringTests {
+    var bartenderLog: DeletionLog {
+        DeletionLog(records: [DeletedAppRecord(bundleID: "com.surteesstudios.Bartender", name: "Bartender 5",
+                                               path: "/Applications/Bartender 5.app", noticedOn: now.addingTimeInterval(-86_400),
+                                               teamID: "8DD663WDX4", containers: ["8DD663WDX4.com.surteesstudios.shared"])])
+    }
+
+    @Test func containerOfDeletedAppIsConfirmedEvenIfNamedDifferently() throws {
+        let leftover = try #require(matcher(EvidenceSources(deletionLog: bartenderLog))
+            .evaluate(item("8DD663WDX4.com.surteesstudios.shared", .groupContainers, in: "/Users/test/Library/Group Containers")))
+        #expect(leftover.evidence.contains { $0.kind == .confirmedDeleted })
+        #expect(leftover.confidence == .high)
+        #expect(leftover.item.displayNameHint == "Bartender 5")
+    }
+
+    @Test func helperSignedByDeletedAppsTeamIsConfirmed() throws {
+        let helper = ScannedItem(path: "/Library/PrivilegedHelperTools/com.surteesstudios.unrelated-name", kind: .privilegedHelper,
+                                 scope: .system, signingTeamID: "8DD663WDX4")
+        let leftover = try #require(matcher(EvidenceSources(deletionLog: bartenderLog)).evaluate(helper))
+        #expect(leftover.evidence.contains { $0.kind == .confirmedDeleted })
+    }
+
+    @Test func logCarriesTeamAndContainersFromSnapshot() {
+        let previous = [SnapshotApp(bundleID: "com.gone.App", name: "Gone", path: "/Applications/Gone.app",
+                                    teamID: "ABCDE12345", containers: ["group.com.gone.shared"])]
+        let record = DeletionLog(records: []).updated(previous: previous, index: index, now: now).records.first
+        #expect(record?.teamID == "ABCDE12345")
+        #expect(record?.containers == ["group.com.gone.shared"])
+    }
+
+    @Test func oldSnapshotsWithoutTeamStillDecode() throws {
+        let json = #"[{"bundleID":"com.a.b","name":"B","path":"/Applications/B.app"}]"#
+        let apps = try JSONDecoder().decode([SnapshotApp].self, from: Data(json.utf8))
+        #expect(apps.first?.teamID == nil)
+        #expect(apps.first?.containers == nil)
+    }
+}

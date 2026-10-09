@@ -50,7 +50,8 @@ struct InstalledAppCollector: Sendable {
             readBundleTree(at: path, signing: signing, apps: &apps, extraIDs: &extraIDs)
             if apps.count > first, applicationFolders.contains(where: path.hasPrefix) {
                 let app = apps[first]
-                snapshot.append(SnapshotApp(bundleID: app.bundleID, name: app.name ?? app.bundleID, path: path))
+                snapshot.append(SnapshotApp(bundleID: app.bundleID, name: app.name ?? app.bundleID, path: path,
+                                            teamID: signing.teamID, containers: signing.containers))
             }
         }
         extraIDs.formUnion(launchdLabels())
