@@ -34,7 +34,7 @@ enum DryRun {
         for app in apps {
             print("■ \(app.displayName)  [\(app.confidence.displayName)]  \(ByteCountFormatter.string(fromByteCount: app.totalSize, countStyle: .file))")
             for leftover in app.leftovers {
-                let size = ByteCountFormatter.string(fromByteCount: leftover.item.size ?? 0, countStyle: .file)
+                let size = leftover.item.size.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? "unknown"
                 print("   \(leftover.confidence.displayName.padding(toLength: 6, withPad: " ", startingAt: 0)) \(size.padding(toLength: 10, withPad: " ", startingAt: 0)) \((leftover.item.path as NSString).abbreviatingWithTildeInPath)")
                 for evidence in leftover.evidence { print("          \(evidence.summary)") }
             }

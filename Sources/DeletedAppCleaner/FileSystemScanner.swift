@@ -4,9 +4,15 @@ import Foundation
 /// Lists every catalog location, asks `OrphanMatcher` about each entry, measures survivors and groups them.
 struct FileSystemScanner: Sendable {
     let home: String
+    /// Without Full Disk Access, sandboxed app data is never opened: macOS would stop the scan for a privacy prompt.
+    var hasFullDiskAccess = true
 
     /// Cap on files visited when measuring one leftover, so a huge cache can't stall the scan.
     private static let measureFileLimit = 200_000
+    /// A measurement still running after this is assumed blocked by a privacy prompt; its size stays unknown.
+    static let measureTimeout: TimeInterval = 10
+    /// Kinds that hold other apps' sandboxed data, protected by "access data from other apps".
+    static let protectedKinds: Set<LeftoverKind> = [.containers, .groupContainers, .applicationScripts]
 
     func scan(matcher: OrphanMatcher, progress: @Sendable (String) -> Void) async -> [DeletedApp] {
         var candidates: [ScannedItem] = []
@@ -21,9 +27,17 @@ struct FileSystemScanner: Sendable {
         let orphans = candidates.filter { matcher.evaluate($0) != nil }
 
         progress("Measuring \(orphans.count) leftovers")
+        let measurable = hasFullDiskAccess
+        let blocked = BlockedKinds()
         let measured = await withTaskGroup(of: ScannedItem.self) { group in
             for item in orphans {
-                group.addTask { Self.measure(item) }
+                group.addTask {
+                    // Size and dates stay unknown where opening the item could trigger a privacy prompt.
+                    guard measurable || !Self.protectedKinds.contains(item.kind), !blocked.contains(item.kind) else { return item }
+                    let result = await Self.measure(item, timeout: Self.measureTimeout)
+                    if result.size == nil, item.kind != .packageReceipt { blocked.insert(item.kind) }
+                    return result
+                }
             }
             var result: [ScannedItem] = []
             for await item in group { result.append(item) }
@@ -62,7 +76,7 @@ struct FileSystemScanner: Sendable {
             if location.kind == .privilegedHelper, format == S_IFREG {
                 item.signingTeamID = InstalledAppCollector.teamID(atPath: path)
             }
-            if location.kind == .containers || location.kind == .groupContainers {
+            if hasFullDiskAccess, location.kind == .containers || location.kind == .groupContainers {
                 item.declaredOwnerID = Self.containerOwner(at: path)
             }
             return item
@@ -96,6 +110,36 @@ struct FileSystemScanner: Sendable {
         }
         return LaunchJobInfo(label: label, program: program, programExists: FileManager.default.fileExists(atPath: program),
                              associatedBundleIDs: associated)
+    }
+
+    /// `measure` with a time limit. A thread blocked by a privacy prompt can't be cancelled, so it is abandoned and
+    /// the item comes back unmeasured.
+    static func measure(_ item: ScannedItem, timeout: TimeInterval) async -> ScannedItem {
+        await withCheckedContinuation { continuation in
+            let once = ResumeOnce(continuation)
+            DispatchQueue.global(qos: .userInitiated).async { once.resume(measure(item)) }
+            DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { once.resume(item) }
+        }
+    }
+
+    private final class ResumeOnce: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<ScannedItem, Never>?
+        init(_ continuation: CheckedContinuation<ScannedItem, Never>) { self.continuation = continuation }
+        func resume(_ item: ScannedItem) {
+            lock.withLock {
+                continuation?.resume(returning: item)
+                continuation = nil
+            }
+        }
+    }
+
+    /// Kinds where a measurement timed out; the rest of that kind is skipped so stuck threads don't pile up.
+    private final class BlockedKinds: @unchecked Sendable {
+        private let lock = NSLock()
+        private var kinds = Set<LeftoverKind>()
+        func insert(_ kind: LeftoverKind) { lock.withLock { _ = kinds.insert(kind) } }
+        func contains(_ kind: LeftoverKind) -> Bool { lock.withLock { kinds.contains(kind) } }
     }
 
     /// Adds allocated size and the newest modification date inside the item.

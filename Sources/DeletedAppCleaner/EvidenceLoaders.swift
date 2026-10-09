@@ -169,7 +169,8 @@ enum ScanPipeline {
                                       casks: CaskIndexLoader.load(home: home))
         let safety = SafetyRules(ignoredKeys: ignoredKeys, systemVocabulary: SystemVocabulary.load(home: home))
         let matcher = OrphanMatcher(index: collected.index, safety: safety, sources: sources, now: now)
-        let apps = await FileSystemScanner(home: home).scan(matcher: matcher, progress: progress)
+        let scanner = FileSystemScanner(home: home, hasFullDiskAccess: PermissionChecker.hasFullDiskAccess(home: home))
+        let apps = await scanner.scan(matcher: matcher, progress: progress)
         return Result(index: collected.index, apps: apps)
     }
 }
