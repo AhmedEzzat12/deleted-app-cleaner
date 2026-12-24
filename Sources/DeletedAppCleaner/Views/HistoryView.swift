@@ -11,7 +11,7 @@ struct HistoryView: View {
             if model.history.records.isEmpty {
                 ContentUnavailableView("Nothing Cleaned Yet", systemImage: "clock",
                                        description: Text("Items you move to the Trash are listed here so you can put them back."))
-                    .frame(maxHeight: .infinity)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 List(model.history.records) { record in
                     HistoryRow(record: record, model: model)
@@ -21,7 +21,7 @@ struct HistoryView: View {
                 Label(message, systemImage: "info.circle")
                     .font(.callout)
                     .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                    .lineLimit(4)
                     .padding(.horizontal, 20)
                     .padding(.top, 10)
             }
