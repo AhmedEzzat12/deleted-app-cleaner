@@ -12,7 +12,7 @@ struct ContentView: View {
             VStack(spacing: 0) {
                 DetailView(model: model)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                if model.phase == .ready || model.phase == .cleaning, model.mode == .installed ? model.uninstallPlan != nil : !model.apps.isEmpty {
+                if model.phase == .ready || model.phase == .cleaning, showCleanBar {
                     Divider()
                     CleanBar(model: model) { model.isConfirmingClean = true }
                 }
@@ -38,6 +38,15 @@ struct ContentView: View {
             if model.phase == .idle { model.scan() }
         }
         .onChange(of: model.visibleApps.map(\.id)) { model.ensureVisibleSelection() }
+        .onChange(of: model.visibleLocalBuilds.map(\.id)) { model.ensureVisibleSelection() }
+    }
+
+    private var showCleanBar: Bool {
+        switch model.mode {
+        case .leftovers: !model.apps.isEmpty
+        case .localBuilds: !model.localBuildGroups.isEmpty
+        case .installed: model.uninstallPlan != nil
+        }
     }
 
     @ToolbarContentBuilder
@@ -50,15 +59,17 @@ struct ContentView: View {
             }
             .pickerStyle(.segmented)
             .help("Minimum confidence to show")
-            .disabled(model.mode == .installed)
+            .disabled(model.mode != .leftovers)
 
             Menu {
-                Button("Check All High-Confidence Items") { model.checkAllHighConfidence() }
+                Button(model.mode == .localBuilds ? "Check All Build Products" : "Check All High-Confidence Items") {
+                    model.checkAllHighConfidence()
+                }
                 Button("Uncheck All") { model.uncheckAll() }
             } label: {
                 Label("Selection", systemImage: "checklist")
             }
-            .disabled(model.apps.isEmpty || model.mode == .installed)
+            .disabled(model.mode == .installed || (model.mode == .leftovers ? model.apps.isEmpty : model.localBuildGroups.isEmpty))
 
             Button {
                 model.isShowingHistory = true
@@ -87,7 +98,11 @@ struct ContentView: View {
         let owners = Set(model.checkedLeftovers.map(\.owner.displayString)).count
         var parts = model.mode == .installed
             ? ["Removes the app and \((model.checkedLeftovers.count - 1).counted("related item")) (\(Format.bytes(model.checkedSize))). If it's running, it will be asked to quit."]
-            : ["\(Format.bytes(model.checkedSize)) from \(owners.counted("owner"))."]
+            : ["\(Format.bytes(model.checkedSize)) from \(owners.counted(model.mode == .localBuilds ? "app" : "owner"))."]
+        let archives = model.checkedArchiveCount
+        if archives > 0 {
+            parts.append("Includes \(archives.counted("Xcode archive")) — rebuilding cannot recreate shipped binaries or crash symbols.")
+        }
         let personal = model.checkedPersonalCount
         if personal > 0 {
             parts.append("\(personal.counted("item")) may hold data you created, such as documents, saves or accounts.")
@@ -107,13 +122,18 @@ struct SidebarView: View {
         VStack(spacing: 0) {
             Picker("Mode", selection: $model.mode) {
                 Text("Leftovers").tag(AppModel.Mode.leftovers)
-                Text("Installed Apps").tag(AppModel.Mode.installed)
+                Text("Builds").tag(AppModel.Mode.localBuilds)
+                Text("Installed").tag(AppModel.Mode.installed)
             }
             .pickerStyle(.segmented)
             .labelsHidden()
             .padding(.horizontal, 12)
             .padding(.bottom, 8)
-            if model.mode == .installed { InstalledAppList(model: model) } else { leftovers }
+            switch model.mode {
+            case .leftovers: leftovers
+            case .localBuilds: LocalBuildsList(model: model)
+            case .installed: InstalledAppList(model: model)
+            }
         }
     }
 
@@ -218,12 +238,17 @@ struct DetailView: View {
             }
             .padding()
         case .ready, .cleaning:
-            if model.mode == .installed {
+            switch model.mode {
+            case .installed:
                 UninstallView(model: model)
-            } else if let app = model.selectedApp {
-                LeftoverListView(app: app, model: model)
-            } else {
-                ContentUnavailableView("Select an App", systemImage: "sidebar.left")
+            case .localBuilds:
+                LocalBuildDetailView(model: model)
+            case .leftovers:
+                if let app = model.selectedApp {
+                    LeftoverListView(app: app, model: model)
+                } else {
+                    ContentUnavailableView("Select an App", systemImage: "sidebar.left")
+                }
             }
         }
     }
@@ -251,7 +276,7 @@ struct LeftoverListView: View {
                 Spacer()
                 VStack(alignment: .trailing, spacing: 4) {
                     Text(Format.size(of: app)).font(.title3.monospacedDigit())
-                    if app.leftovers.first?.item.kind != .application { ConfidenceBadge(confidence: app.confidence) }
+                    if model.mode == .leftovers { ConfidenceBadge(confidence: app.confidence) }
                 }
             }
             .padding()
@@ -296,9 +321,15 @@ struct LeftoverRow: View {
                             .foregroundStyle(.secondary)
                             .help("This folder can hold data you created, not just caches")
                     }
+                    if leftover.item.kind == .xcodeArchive {
+                        Image(systemName: "archivebox.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                            .help("Xcode archive: holds shipped binary and crash symbols (rebuilding cannot recreate it)")
+                    }
                 }
                 Text(leftover.reason)
-                    .help(leftover.evidence.map(\.summary).joined(separator: "\n") + "\nScore \(leftover.score)")
+                    .help(leftover.evidence.isEmpty ? leftover.reason : leftover.evidence.map(\.summary).joined(separator: "\n") + "\nScore \(leftover.score)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
@@ -312,15 +343,17 @@ struct LeftoverRow: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            if leftover.item.kind != .application { ConfidenceBadge(confidence: leftover.confidence) }
+            if model.mode == .leftovers { ConfidenceBadge(confidence: leftover.confidence) }
         }
         .contentShape(Rectangle())
         .onTapGesture { model.toggle(leftover) }
         .contextMenu {
             Button("Reveal in Finder") { model.reveal(leftover) }
             Button("Copy Path") { model.copyPath(leftover) }
-            Divider()
-            Button("Always Ignore “\(leftover.owner.displayString)”") { model.ignore(ownerKey: leftover.owner.displayString) }
+            if leftover.item.kind != .application && leftover.item.kind != .localBuild && leftover.item.kind != .xcodeArchive {
+                Divider()
+                Button("Always Ignore “\(leftover.owner.displayString)”") { model.ignore(ownerKey: leftover.owner.displayString) }
+            }
         }
     }
 }

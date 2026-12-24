@@ -60,8 +60,15 @@ final class AppModel {
         return Date().timeIntervalSince(scannedAt) > Self.resultLifetime
     }
 
-    enum Mode: Hashable { case leftovers, installed }
+    enum Mode: Hashable { case leftovers, localBuilds, installed }
     var mode: Mode = .leftovers
+    /// Locally built `.app` copies and archives, grouped by app.
+    private(set) var localBuildGroups: [LocalBuildGroup] = []
+    var selectedBuildGroupID: LocalBuildGroup.ID?
+    /// False (default): remove `.app` copies only. True: remove enclosing derived-data/xcodebuild folders too.
+    var removeBuildFolders = false {
+        didSet { if removeBuildFolders != oldValue { migrateBuildChecks(toFolders: removeBuildFolders) } }
+    }
     /// Third-party apps that can be uninstalled.
     private(set) var installedApps: [SnapshotApp] = []
     private var inventory: ScanInventory?
@@ -126,19 +133,52 @@ final class AppModel {
         visibleApps.first { $0.id == selectedAppID }
     }
 
+    var visibleLocalBuilds: [DeletedApp] {
+        let query = searchText.trimmingCharacters(in: .whitespaces)
+        return localBuildGroups.compactMap { group in
+            let app = group.asDeletedApp(includeBuildFolders: removeBuildFolders)
+            guard !app.leftovers.isEmpty else { return nil }
+            if !query.isEmpty,
+               !app.displayName.localizedCaseInsensitiveContains(query),
+               !app.ownerKeys.contains(where: { $0.localizedCaseInsensitiveContains(query) }) {
+                return nil
+            }
+            return app
+        }
+    }
+
+    var selectedLocalBuildGroup: LocalBuildGroup? {
+        localBuildGroups.first { $0.id == selectedBuildGroupID }
+    }
+
+    var selectedLocalBuildApp: DeletedApp? {
+        visibleLocalBuilds.first { $0.id == selectedBuildGroupID }
+    }
+
     /// Keeps the detail pane populated when filtering hides the selected app.
     func ensureVisibleSelection() {
         let visible = visibleApps
         if !visible.contains(where: { $0.id == selectedAppID }) {
             selectedAppID = visible.first?.id
         }
+        let builds = visibleLocalBuilds
+        if !builds.contains(where: { $0.id == selectedBuildGroupID }) {
+            selectedBuildGroupID = builds.first?.id
+        }
     }
 
     /// Checked leftovers that are currently visible (filters hide, never silently clean).
     var checkedLeftovers: [Leftover] {
-        let candidates = mode == .installed ? uninstallPlan?.leftovers ?? [] : visibleApps.flatMap(\.leftovers)
+        let candidates: [Leftover]
+        switch mode {
+        case .leftovers: candidates = visibleApps.flatMap(\.leftovers)
+        case .localBuilds: candidates = visibleLocalBuilds.flatMap(\.leftovers)
+        case .installed: candidates = uninstallPlan?.leftovers ?? []
+        }
         return candidates.filter { checked.contains($0.id) }
     }
+
+    var checkedArchiveCount: Int { checkedLeftovers.filter { $0.item.kind == .xcodeArchive }.count }
 
     var visibleInstalledApps: [SnapshotApp] {
         let query = searchText.trimmingCharacters(in: .whitespaces)
@@ -191,14 +231,23 @@ final class AppModel {
             installedAppCount = index.appCount
             scannedAt = Date()
             apps = found
+            localBuildGroups = result.localBuilds
             installedApps = result.installed
             inventory = result.inventory
             if installedApps.contains(where: { $0.path == selectedInstalledPath }) { planUninstall() } else { selectedInstalledPath = nil }
-            // Pre-check only High confidence items (score ≥ 4).
+            // Pre-check only High confidence items (score ≥ 4) and safe local build products (never archives or dev app data).
             scanWarning = result.warning
-            checked = result.warning == nil ? Set(found.flatMap(\.leftovers).filter { $0.confidence == .high }.map(\.id)) : []
+            var initialChecks: Set<String> = result.warning == nil
+                ? Set(found.flatMap(\.leftovers).filter { $0.confidence == .high }.map(\.id))
+                : []
+            let buildApps = result.localBuilds.map { $0.asDeletedApp(includeBuildFolders: removeBuildFolders) }
+            initialChecks.formUnion(buildApps.flatMap(\.leftovers).filter { $0.item.kind == .localBuild }.map(\.id))
+            checked = initialChecks
             if selectedAppID == nil || !found.contains(where: { $0.id == selectedAppID }) {
                 selectedAppID = found.first?.id
+            }
+            if selectedBuildGroupID == nil || !result.localBuilds.contains(where: { $0.id == selectedBuildGroupID }) {
+                selectedBuildGroupID = result.localBuilds.first?.id
             }
             phase = .ready
         }
@@ -224,10 +273,41 @@ final class AppModel {
     }
 
     func checkAllHighConfidence() {
-        checked.formUnion(visibleApps.flatMap(\.leftovers).filter { $0.confidence == .high }.map(\.id))
+        switch mode {
+        case .leftovers:
+            checked.formUnion(visibleApps.flatMap(\.leftovers).filter { $0.confidence == .high }.map(\.id))
+        case .localBuilds:
+            checked.formUnion(visibleLocalBuilds.flatMap(\.leftovers).filter { $0.item.kind == .localBuild }.map(\.id))
+        case .installed:
+            break
+        }
     }
 
-    func uncheckAll() { checked.removeAll() }
+    func uncheckAll() {
+        switch mode {
+        case .leftovers: checked.subtract(visibleApps.flatMap(\.leftovers).map(\.id))
+        case .localBuilds: checked.subtract(visibleLocalBuilds.flatMap(\.leftovers).map(\.id))
+        case .installed: checked.removeAll()
+        }
+    }
+
+    private func migrateBuildChecks(toFolders: Bool) {
+        for group in localBuildGroups {
+            for copy in group.copies where copy.kind == .product {
+                guard let folder = copy.buildFolderItem?.path else { continue }
+                if toFolders {
+                    if checked.remove(copy.item.path) != nil { checked.insert(folder) }
+                } else {
+                    if checked.contains(folder) { checked.insert(copy.item.path) }
+                }
+            }
+            if !toFolders {
+                for copy in group.copies where copy.kind == .product {
+                    if let folder = copy.buildFolderItem?.path { checked.remove(folder) }
+                }
+            }
+        }
+    }
 
     func ignore(ownerKey: String) {
         ignoredKeys.insert(ownerKey.lowercased())
@@ -243,8 +323,10 @@ final class AppModel {
             return
         }
         // Skip anything whose owner is running right now (reinstalled or relaunched since the scan).
+        // Local builds are checked by exact path inside DeletionService, so a running installed copy doesn't block cleaning old builds.
         let running = NSWorkspace.shared.runningApplications.compactMap { $0.bundleIdentifier?.lowercased() }
         let targets = checkedLeftovers.filter { leftover in
+            if leftover.item.kind == .localBuild || leftover.item.kind == .xcodeArchive { return true }
             guard case .bundleID(let id) = leftover.owner else { return true }
             let key = id.lowercased()
             return !running.contains { $0 == key || $0.hasPrefix(key + ".") || key.hasPrefix($0 + ".") }
@@ -253,7 +335,8 @@ final class AppModel {
         phase = .cleaning
         let permanent = permanentDelete
         let service = DeletionService(home: home)
-        let appNames = Dictionary(apps.flatMap { app in app.leftovers.map { ($0.id, app.displayName) } }, uniquingKeysWith: { first, _ in first })
+        let allApps = apps + visibleLocalBuilds
+        let appNames = Dictionary(allApps.flatMap { app in app.leftovers.map { ($0.id, app.displayName) } }, uniquingKeysWith: { first, _ in first })
 
         Task {
             let outcome = await Task.detached(priority: .userInitiated) {
@@ -271,9 +354,20 @@ final class AppModel {
                 apps[index].leftovers.removeAll { removed.contains($0.id) }
             }
             apps.removeAll { $0.leftovers.isEmpty }
+            for index in localBuildGroups.indices {
+                localBuildGroups[index].copies.removeAll { copy in
+                    removed.contains(copy.item.path)
+                        || (copy.buildFolderItem.map { removed.contains($0.path) } ?? false)
+                }
+                localBuildGroups[index].appData.removeAll { removed.contains($0.id) }
+            }
+            localBuildGroups.removeAll { $0.copies.isEmpty && $0.appData.isEmpty }
             checked.subtract(removed)
             if let selectedAppID, !apps.contains(where: { $0.id == selectedAppID }) {
                 self.selectedAppID = apps.first?.id
+            }
+            if let selectedBuildGroupID, !localBuildGroups.contains(where: { $0.id == selectedBuildGroupID }) {
+                self.selectedBuildGroupID = localBuildGroups.first?.id
             }
             lastOutcome = outcome
             phase = .ready
