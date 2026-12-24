@@ -62,6 +62,9 @@ public enum CandidateExtractor {
             name = String(name[..<range.lowerBound])
         }
 
+        // Plug-ins are "<name or ID>.<bundle type>".
+        if kind == .plugIn { name = (name as NSString).deletingPathExtension }
+
         for suffix in strippedSuffixes where name.hasSuffix(suffix) {
             name = String(name.dropLast(suffix.count))
             break

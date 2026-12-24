@@ -5,7 +5,7 @@ import SwiftUI
 @main
 enum Entry {
     @MainActor static func main() {
-        guard CommandLine.arguments.contains("--list") else {
+        guard CommandLine.arguments.contains(where: ["--list", "--plan"].contains) else {
             DeletedAppCleanerApp.main()
             return
         }
@@ -19,7 +19,8 @@ enum Entry {
     }
 }
 
-/// `DeletedAppCleaner --list`: read-only scan printed to stdout, for checking results without the UI.
+/// Read-only output for checking results without the UI: `--list` prints the leftovers, `--plan [name]` what
+/// uninstalling an app (or, without a name, each app) would remove.
 enum DryRun {
     static func run(runningBundleIDs: Set<String>) async {
         let home = NSHomeDirectory()
@@ -27,9 +28,18 @@ enum DryRun {
         let result = await ScanPipeline.run(home: home, runningBundleIDs: runningBundleIDs, ignoredKeys: ignored, persist: false) {
             FileHandle.standardError.write(Data("\($0)\n".utf8))
         }
-        let index = result.index, apps = result.apps
+        let index = result.index
+        var apps = result.apps
+        if let flag = CommandLine.arguments.firstIndex(of: "--plan") {
+            let name = CommandLine.arguments.dropFirst(flag + 1).first
+            apps = []
+            for app in result.installed where name == nil || app.name.localizedCaseInsensitiveContains(name!) {
+                apps.append(await ScanPipeline.uninstallPlan(for: app, inventory: result.inventory, home: home))
+            }
+        }
         print("Installed bundles indexed: \(index.appCount)")
         print("Full Disk Access: \(PermissionChecker.hasFullDiskAccess(home: home))")
+        if let warning = result.warning { print("Warning: \(warning)") }
         print("Deleted apps: \(apps.count)\n")
         for app in apps {
             print("■ \(app.displayName)  [\(app.confidence.displayName)]  \(ByteCountFormatter.string(fromByteCount: app.totalSize, countStyle: .file))")
@@ -58,6 +68,8 @@ struct DeletedAppCleanerApp: App {
                 Button("Scan Again") { model.scan() }
                     .keyboardShortcut("r")
                     .disabled(model.isScanning || model.phase == .cleaning)
+                Button("Clean History…") { model.isShowingHistory = true }
+                    .keyboardShortcut("y")
             }
         }
     }

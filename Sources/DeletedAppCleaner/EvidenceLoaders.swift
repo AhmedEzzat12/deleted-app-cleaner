@@ -131,12 +131,17 @@ struct DeletionLogStore: Sendable {
     private var snapshotURL: URL { directory.appendingPathComponent("installed-apps.json") }
     private var logURL: URL { directory.appendingPathComponent("deleted-apps.json") }
 
+    func previousSnapshot() -> [SnapshotApp] {
+        (try? Data(contentsOf: snapshotURL)).flatMap { try? JSONDecoder().decode([SnapshotApp].self, from: $0) } ?? []
+    }
+
     /// Updates the log against the current scan. With `persist` false (the read-only `--list` mode) nothing is written.
     func update(with collected: InstalledAppCollector.Collected, now: Date, persist: Bool) -> DeletionLog {
         let decoder = JSONDecoder()
-        let previous = (try? Data(contentsOf: snapshotURL)).flatMap { try? decoder.decode([SnapshotApp].self, from: $0) } ?? []
+        let previous = previousSnapshot()
         let log = (try? Data(contentsOf: logURL)).flatMap { try? decoder.decode(DeletionLog.self, from: $0) } ?? DeletionLog(records: [])
-        let updated = log.updated(previous: previous, index: collected.index, now: now)
+        let updated = log.updated(previous: previous, index: collected.index, now: now,
+                                  pathExists: { FileManager.default.fileExists(atPath: $0) })
         if persist {
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -155,6 +160,10 @@ enum ScanPipeline {
     struct Result: Sendable {
         var index: InstalledAppIndex
         var apps: [DeletedApp]
+        var installed: [SnapshotApp]
+        var inventory: ScanInventory
+        /// Why the results deserve extra care; nothing is pre-checked then.
+        var warning: String?
     }
 
     /// - Parameter persist: whether to update the stored app snapshot and deletion log (false for `--list`).
@@ -162,15 +171,44 @@ enum ScanPipeline {
                     progress: @escaping @Sendable (String) -> Void) async -> Result {
         let now = Date()
         progress("Finding installed apps")
-        let collected = InstalledAppCollector(home: home, runningBundleIDs: runningBundleIDs).collect()
+        let store = DeletionLogStore(home: home)
+        let unmounted = SnapshotApp.onUnmountedVolumes(store.previousSnapshot()) { FileManager.default.fileExists(atPath: $0) }
+        let collected = InstalledAppCollector(home: home, runningBundleIDs: runningBundleIDs, unmountedApps: unmounted).collect()
         progress("Loading evidence")
         let sources = EvidenceSources(installHistory: InstallHistoryReader.load(),
-                                      deletionLog: DeletionLogStore(home: home).update(with: collected, now: now, persist: persist),
+                                      deletionLog: store.update(with: collected, now: now, persist: persist && collected.isComplete),
                                       casks: CaskIndexLoader.load(home: home))
         let safety = SafetyRules(ignoredKeys: ignoredKeys, systemVocabulary: SystemVocabulary.load(home: home))
         let matcher = OrphanMatcher(index: collected.index, safety: safety, sources: sources, now: now)
         let scanner = FileSystemScanner(home: home, hasFullDiskAccess: PermissionChecker.hasFullDiskAccess(home: home))
-        let apps = await scanner.scan(matcher: matcher, progress: progress)
-        return Result(index: collected.index, apps: apps)
+        let candidates = scanner.candidates(progress: progress)
+        var apps = await scanner.orphans(in: candidates, matcher: matcher, progress: progress)
+        // Second opinion from LaunchServices, which knows apps Spotlight doesn't index.
+        for position in apps.indices {
+            apps[position].leftovers.removeAll { !$0.item.kind.isLaunchJob && LiveApps.installedApp(for: $0.owner) != nil }
+        }
+        apps.removeAll { $0.leftovers.isEmpty }
+        let warning = collected.isComplete ? nil
+            : "Spotlight didn't respond, so apps in unusual folders may be missing from the comparison. Nothing is pre-selected."
+        let inventory = ScanInventory(apps: collected.apps, extraBundleIDs: collected.extraBundleIDs, extraNames: collected.extraNames,
+                                      candidates: candidates, safety: safety, sources: sources)
+        let installed = collected.snapshot
+            .filter { $0.bundleID != AppStorage.bundleID && UninstallPlanner.isUninstallable(path: $0.path, bundleID: $0.bundleID, home: home) }
+            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        return Result(index: collected.index, apps: apps, installed: installed, inventory: inventory, warning: warning)
+    }
+
+    /// The app and everything it would leave behind, as one group. The app itself is the first item.
+    static func uninstallPlan(for app: SnapshotApp, inventory: ScanInventory, home: String) async -> DeletedApp {
+        let scanner = FileSystemScanner(home: home, hasFullDiskAccess: PermissionChecker.hasFullDiskAccess(home: home))
+        let matcher = UninstallPlanner.matcher(removing: app, from: inventory, home: home, now: Date())
+        let owned = UninstallPlanner.leftovers(of: app, in: inventory.candidates, matcher: matcher).map(\.item)
+        let bundle = ScannedItem(path: app.path, kind: .application, scope: .user, identity: FileIdentity(path: app.path))
+        var measured = await scanner.measure(owned + [bundle])
+        let appItem = measured.firstIndex { $0.kind == .application }.map { measured.remove(at: $0) } ?? bundle
+        var leftovers = UninstallPlanner.leftovers(of: app, in: measured, matcher: matcher)
+        leftovers.sort { ($0.item.kind.displayName, $0.item.path) < ($1.item.kind.displayName, $1.item.path) }
+        leftovers.insert(Leftover(item: appItem, owner: .bundleID(app.bundleID), confidence: .high, reason: "The app itself"), at: 0)
+        return DeletedApp(id: app.path, displayName: app.name, ownerKeys: [app.bundleID], leftovers: leftovers)
     }
 }

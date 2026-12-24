@@ -13,6 +13,32 @@ public struct SafetyRules: Sendable {
         self.systemVocabulary = systemVocabulary
     }
 
+    /// Device-management, endpoint-security and VPN products. Their services can look orphaned while still
+    /// protecting or connecting the Mac, and only the vendor's own uninstaller removes them properly.
+    static let protectedServiceTokens = [
+        "jamf", "kandji", "mosyle", "intune", "crowdstrike", "sentinelone", "carbonblack", "paloaltonetworks", "sophos",
+        "eset", "malwarebytes", "kaspersky", "bitdefender", "santa", "littlesnitch", "objective-see", "anyconnect",
+        "secureclient", "globalprotect", "tailscale", "wireguard", "mullvad", "nordvpn", "protonvpn", "expressvpn",
+        "zscaler", "netskope", "warp", "perimeter81",
+    ]
+
+    /// Password managers, authenticators, key stores and wallets.
+    static let sensitiveTokens = [
+        "1password", "onepassword", "agilebits", "bitwarden", "lastpass", "keepass", "dashlane", "enpass", "authy", "yubico",
+        "gnupg", "gpgtools", "keychain", "strongbox", "ledgerlive", "ledger-live", "metamask", "electrum", "exodus",
+    ]
+
+    public func isSensitive(_ item: ScannedItem, owner: OwnerKey) -> Bool {
+        let key = owner.displayString.lowercased()
+        return Self.sensitiveTokens.contains { key.contains($0) }
+    }
+
+    static func isProtectedService(_ item: ScannedItem, owner: OwnerKey) -> Bool {
+        guard item.kind.isBackgroundService else { return false }
+        let key = owner.displayString.lowercased()
+        return protectedServiceTokens.contains { key.contains($0) } || key.split(separator: ".").contains("mdm")
+    }
+
     /// macOS system folders that look like app data but belong to the OS (normalized names).
     static let systemNames: Set<String> = [
         "addressbook", "animoji", "callhistorydb", "callhistorytransactions", "clouddocs", "cloudkit",
@@ -41,7 +67,7 @@ public struct SafetyRules: Sendable {
         "org.cups.", "org.swift.", "org.python.", "org.openssh.", "org.ntp.", "org.postfix.", "org.x.",
         "com.amplitude.", "com.segment.", "com.bugsnag.", "com.plausiblelabs.", "com.revenuecat.", "io.branch",
         "org.jcef.", "com.crashlytics", "io.sentry.", "com.firebase.", "com.google.firebase", "com.mixpanel.",
-        "com.appsflyer.", "net.hockeyapp.", "com.microsoft.appcenter", "io.realm.", "org.sparkle-project.",
+        "com.appsflyer.", "com.telemetrydeck", "net.hockeyapp.", "com.microsoft.appcenter", "io.realm.", "org.sparkle-project.",
         "com.qtproject", "com.jetbrains.jbr.", "com.heapanalytics.", "com.newrelic.", "com.datadoghq.",
         "com.onesignal.", "com.braze.", "com.intercom.", "com.adjust.", "com.launchdarkly.", "io.embrace.",
     ]
@@ -57,7 +83,7 @@ public struct SafetyRules: Sendable {
     ]
 
     public func isExcluded(_ item: ScannedItem, owner: OwnerKey) -> Bool {
-        if item.isSymlink { return true }
+        if item.isSymlink || Self.isProtectedService(item, owner: owner) { return true }
         if item.name.hasPrefix(".") { return true }
         if ignoredKeys.contains(owner.displayString.lowercased()) { return true }
 

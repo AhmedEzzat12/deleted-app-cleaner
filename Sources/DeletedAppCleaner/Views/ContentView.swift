@@ -12,7 +12,7 @@ struct ContentView: View {
             VStack(spacing: 0) {
                 DetailView(model: model)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                if model.phase == .ready || model.phase == .cleaning, !model.apps.isEmpty {
+                if model.phase == .ready || model.phase == .cleaning, model.mode == .installed ? model.uninstallPlan != nil : !model.apps.isEmpty {
                     Divider()
                     CleanBar(model: model) { model.isConfirmingClean = true }
                 }
@@ -21,16 +21,19 @@ struct ContentView: View {
         .searchable(text: $model.searchText, placement: .sidebar, prompt: "Filter apps")
         .toolbar { toolbar }
         .confirmationDialog(confirmTitle, isPresented: $model.isConfirmingClean, titleVisibility: .visible) {
-            Button(model.permanentDelete ? "Delete Permanently" : "Move to Trash", role: .destructive) { model.clean() }
+            Button(model.permanentDelete ? "Delete Permanently" : "Move to Trash", role: .destructive) {
+                if model.mode == .installed { model.uninstall() } else { model.clean() }
+            }
             Button("Cancel", role: .cancel) {}
         } message: {
             Text(confirmMessage)
         }
         .sheet(isPresented: Binding(get: { model.lastOutcome != nil }, set: { if !$0 { model.lastOutcome = nil } })) {
             if let outcome = model.lastOutcome {
-                OutcomeView(outcome: outcome) { model.lastOutcome = nil }
+                OutcomeView(outcome: outcome, onUndo: model.canUndoLastClean ? { model.undoLastClean() } : nil) { model.lastOutcome = nil }
             }
         }
+        .sheet(isPresented: $model.isShowingHistory) { HistoryView(model: model) }
         .task {
             if model.phase == .idle { model.scan() }
         }
@@ -47,6 +50,7 @@ struct ContentView: View {
             }
             .pickerStyle(.segmented)
             .help("Minimum confidence to show")
+            .disabled(model.mode == .installed)
 
             Menu {
                 Button("Check All High-Confidence Items") { model.checkAllHighConfidence() }
@@ -54,7 +58,14 @@ struct ContentView: View {
             } label: {
                 Label("Selection", systemImage: "checklist")
             }
-            .disabled(model.apps.isEmpty)
+            .disabled(model.apps.isEmpty || model.mode == .installed)
+
+            Button {
+                model.isShowingHistory = true
+            } label: {
+                Label("History", systemImage: "clock.arrow.circlepath")
+            }
+            .help("Past cleans, and restoring them (⌘Y)")
 
             Button {
                 model.scan()
@@ -67,17 +78,21 @@ struct ContentView: View {
     }
 
     private var confirmTitle: String {
-        let count = model.checkedLeftovers.count
-        let noun = count == 1 ? "item" : "items"
-        return model.permanentDelete
-            ? "Permanently delete \(count) \(noun)?"
-            : "Move \(count) \(noun) to the Trash?"
+        if model.mode == .installed, let app = model.selectedInstalledApp { return "Uninstall \(app.name)?" }
+        let items = model.checkedLeftovers.count.counted("item")
+        return model.permanentDelete ? "Permanently delete \(items)?" : "Move \(items) to the Trash?"
     }
 
     private var confirmMessage: String {
         let owners = Set(model.checkedLeftovers.map(\.owner.displayString)).count
-        var parts = ["\(Format.bytes(model.checkedSize)) from \(owners) \(owners == 1 ? "owner" : "owners")."]
-        if model.permanentDelete { parts.append("This cannot be undone.") }
+        var parts = model.mode == .installed
+            ? ["Removes the app and \((model.checkedLeftovers.count - 1).counted("related item")) (\(Format.bytes(model.checkedSize))). If it's running, it will be asked to quit."]
+            : ["\(Format.bytes(model.checkedSize)) from \(owners.counted("owner"))."]
+        let personal = model.checkedPersonalCount
+        if personal > 0 {
+            parts.append("\(personal.counted("item")) may hold data you created, such as documents, saves or accounts.")
+        }
+        parts.append(model.permanentDelete ? "This cannot be undone." : "You can put them back from History until you empty the Trash.")
         if model.checkedNeedsAdmin { parts.append("Some items are system-wide; macOS will ask for your administrator password.") }
         return parts.joined(separator: " ")
     }
@@ -89,9 +104,28 @@ struct SidebarView: View {
     @Bindable var model: AppModel
 
     var body: some View {
+        VStack(spacing: 0) {
+            Picker("Mode", selection: $model.mode) {
+                Text("Leftovers").tag(AppModel.Mode.leftovers)
+                Text("Installed Apps").tag(AppModel.Mode.installed)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .padding(.horizontal, 12)
+            .padding(.bottom, 8)
+            if model.mode == .installed { InstalledAppList(model: model) } else { leftovers }
+        }
+    }
+
+    private var leftovers: some View {
         List(selection: $model.selectedAppID) {
             if !model.hasFullDiskAccess {
                 Section { FullDiskAccessBanner(model: model) }
+            }
+            if let warning = model.scanWarning, model.phase == .ready {
+                Label(warning, systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             Section {
                 ForEach(model.visibleApps) { app in
@@ -100,7 +134,7 @@ struct SidebarView: View {
                 }
             } header: {
                 if model.phase == .ready {
-                    Text("\(model.visibleApps.count) deleted apps")
+                    Text(model.visibleApps.count.counted("deleted app"))
                         .help("Compared against \(model.installedAppCount) installed bundles")
                 }
             }
@@ -131,7 +165,7 @@ struct AppRow: View {
             CheckboxButton(state: state, action: onToggle)
             VStack(alignment: .leading, spacing: 2) {
                 Text(app.displayName).lineLimit(1)
-                Text("\(app.leftovers.count) \(app.leftovers.count == 1 ? "item" : "items") · \(Format.bytes(app.totalSize))")
+                Text("\(app.leftovers.count.counted("item")) · \(Format.size(of: app))")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -184,7 +218,9 @@ struct DetailView: View {
             }
             .padding()
         case .ready, .cleaning:
-            if let app = model.selectedApp {
+            if model.mode == .installed {
+                UninstallView(model: model)
+            } else if let app = model.selectedApp {
                 LeftoverListView(app: app, model: model)
             } else {
                 ContentUnavailableView("Select an App", systemImage: "sidebar.left")
@@ -214,8 +250,8 @@ struct LeftoverListView: View {
                 }
                 Spacer()
                 VStack(alignment: .trailing, spacing: 4) {
-                    Text(Format.bytes(app.totalSize)).font(.title3.monospacedDigit())
-                    ConfidenceBadge(confidence: app.confidence)
+                    Text(Format.size(of: app)).font(.title3.monospacedDigit())
+                    if app.leftovers.first?.item.kind != .application { ConfidenceBadge(confidence: app.confidence) }
                 }
             }
             .padding()
@@ -241,6 +277,7 @@ struct LeftoverRow: View {
     var body: some View {
         HStack(alignment: .center, spacing: 10) {
             CheckboxButton(state: isChecked ? .all : .none) { model.toggle(leftover) }
+                .disabled(leftover.item.kind == .application)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 4) {
                     if leftover.item.scope == .system {
@@ -253,6 +290,12 @@ struct LeftoverRow: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                         .help(leftover.item.path)
+                    if leftover.item.kind.mayHoldPersonalData {
+                        Image(systemName: "person.crop.circle")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .help("This folder can hold data you created, not just caches")
+                    }
                 }
                 Text(leftover.reason)
                     .help(leftover.evidence.map(\.summary).joined(separator: "\n") + "\nScore \(leftover.score)")
@@ -269,7 +312,7 @@ struct LeftoverRow: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            ConfidenceBadge(confidence: leftover.confidence)
+            if leftover.item.kind != .application { ConfidenceBadge(confidence: leftover.confidence) }
         }
         .contentShape(Rectangle())
         .onTapGesture { model.toggle(leftover) }
@@ -291,7 +334,7 @@ struct CleanBar: View {
     var body: some View {
         HStack(spacing: 12) {
             let count = model.checkedLeftovers.count
-            Text("\(count) \(count == 1 ? "item" : "items") selected · \(Format.bytes(model.checkedSize))")
+            Text("\(count.counted("item")) selected · \(Format.bytes(model.checkedSize))")
                 .monospacedDigit()
             if model.checkedNeedsAdmin {
                 Label("Needs admin", systemImage: "lock.shield")
@@ -311,7 +354,7 @@ struct CleanBar: View {
                     .foregroundStyle(.secondary)
                     .help("Clean will rescan first, in case an app was reinstalled since.")
             }
-            Button(model.resultsAreStale ? "Rescan" : (model.permanentDelete ? "Delete…" : "Move to Trash…")) {
+            Button(model.resultsAreStale ? "Rescan" : (model.mode == .installed ? "Uninstall…" : model.permanentDelete ? "Delete…" : "Move to Trash…")) {
                 if model.resultsAreStale { model.scan() } else { onClean() }
             }
                 .buttonStyle(.borderedProminent)
@@ -327,6 +370,7 @@ struct CleanBar: View {
 
 struct OutcomeView: View {
     let outcome: DeletionOutcome
+    let onUndo: (() -> Void)?
     let onDismiss: () -> Void
 
     var body: some View {
@@ -335,7 +379,7 @@ struct OutcomeView: View {
                 .font(.title3.bold())
                 .foregroundStyle(outcome.failures.isEmpty ? Color.green : Color.orange)
             if !outcome.permanent, !outcome.removed.isEmpty {
-                Text("Items are in the Trash. Empty it to free the space. System items can't use Finder's “Put Back”.")
+                Text("Items are in the Trash. Empty it to free the space, or put them back with Undo or from History.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
@@ -350,6 +394,7 @@ struct OutcomeView: View {
                 .frame(minHeight: 120, maxHeight: 260)
             }
             HStack {
+                if let onUndo { Button("Undo", action: onUndo) }
                 Spacer()
                 Button("OK", action: onDismiss).keyboardShortcut(.defaultAction)
             }
@@ -360,8 +405,7 @@ struct OutcomeView: View {
 
     private var title: String {
         let verb = outcome.permanent ? "Deleted" : "Moved to Trash"
-        let count = outcome.removed.count
-        return "\(verb): \(count) \(count == 1 ? "item" : "items") (\(Format.bytes(outcome.freedBytes)))"
+        return "\(verb): \(outcome.removed.count.counted("item")) (\(Format.bytes(outcome.freedBytes)))"
     }
 }
 
@@ -424,4 +468,18 @@ enum Format {
     static func bytes(_ count: Int64) -> String {
         ByteCountFormatter.string(fromByteCount: count, countStyle: .file)
     }
+
+    /// Total of the known sizes; "—" when nothing could be measured, which is not the same as empty.
+    static func size(of app: DeletedApp) -> String {
+        app.leftovers.allSatisfy { $0.item.size == nil && $0.item.kind != .packageReceipt } ? "—" : bytes(app.totalSize)
+    }
+}
+
+extension Int {
+    /// "1 item", "3 items".
+    func counted(_ noun: String) -> String { "\(self) \(noun)\(self == 1 ? "" : "s")" }
+}
+
+extension String {
+    var lowercasedFirst: String { prefix(1).lowercased() + dropFirst() }
 }

@@ -34,6 +34,9 @@ public struct OrphanMatcher: Sendable {
         // Casks that don't say which app they install can't be checked against what's installed: ignore them.
         let casks = sources.casks.casks(for: item).filter(\.hasIdentity)
         if casks.contains(where: { CaskIndex.isInstalled($0, index: index) }) { return nil }
+        // Listed by several products of a vendor that still has something installed: the family shares it.
+        let vendorIsInstalled = OwnerLookup.identifier(of: owner).map(index.hasInstalledApps(fromVendorOf:)) ?? false
+        if vendorIsInstalled, Set(casks.flatMap(\.apps)).count > 1 { return nil }
 
         var evidence: [Evidence] = []
         var item = item
@@ -61,7 +64,7 @@ public struct OrphanMatcher: Sendable {
 
         // Positive evidence the owner existed.
         var hint: String?
-        let deleted = sources.deletionLog.record(for: item, owner: owner)
+        let deleted = deletedApp(owning: item, owner: owner)
         if let deleted {
             evidence.append(Evidence(.confirmedDeleted, "\(deleted.name) was installed at \(deleted.path) and was gone by \(Self.dayString(deleted.noticedOn))"))
             hint = deleted.name
@@ -77,22 +80,46 @@ public struct OrphanMatcher: Sendable {
             hint = hint ?? cask.name
         }
 
+        // Plug-ins are often installed on their own, so "no such app" says nothing about them.
+        if item.kind == .plugIn, deleted == nil, history == nil, casks.isEmpty { return nil }
+
         // Recent activity argues against, unless we watched the app go (then recent data is expected).
         if deleted == nil, !item.kind.isLaunchJob, item.kind != .packageReceipt,
            let modified = item.lastModified, now.timeIntervalSince(modified) < recentActivityWindow {
             evidence.append(Evidence(.recentlyModified, "Modified \(Self.relativeDays(from: modified, to: now)); something may still use it"))
         }
 
+        // Couldn't read all of it: we don't know that it's idle, so don't pre-check it.
+        if item.activityUnknown, deleted == nil {
+            evidence.append(Evidence(.activityUnknown, "Couldn't be read completely, so recent use can't be ruled out"))
+        }
+        if safety.isSensitive(item, owner: owner) {
+            evidence.append(Evidence(.sensitiveData, "May hold passwords or keys; make sure you have them elsewhere"))
+        }
+
         let score = evidence.reduce(0) { $0 + $1.points }
-        guard let confidence = Evidence.confidence(forScore: score) else { return nil }
-        evidence.sort { abs($0.points) > abs($1.points) }
+        guard var confidence = Evidence.confidence(forScore: score) else { return nil }
+        if evidence.contains(where: \.kind.capsConfidence) { confidence = min(confidence, .medium) }
+        // Warnings first, then strongest signals.
+        evidence.sort { ($0.kind.capsConfidence ? 99 : abs($0.points)) > ($1.kind.capsConfidence ? 99 : abs($1.points)) }
         if item.displayNameHint == nil { item.displayNameHint = hint }
         return Leftover(item: item, owner: owner, confidence: confidence,
                         reason: evidence.map(\.summary).joined(separator: " · "), evidence: evidence)
     }
 
+    /// The vanished app `item` belonged to, if a scan saw it go.
+    func deletedApp(owning item: ScannedItem, owner: OwnerKey) -> DeletedAppRecord? {
+        guard !sources.deletionLog.records.isEmpty else { return nil }
+        if let record = sources.deletionLog.record(for: item, owner: owner) { return record }
+        // Homebrew knows which app an oddly named file belongs to ("ZoomChat.plist").
+        return sources.casks.casks(for: item).lazy.flatMap(\.bundleIDs)
+            .compactMap { sources.deletionLog.record(for: .bundleID($0)) }.first
+    }
+
     /// Ownership proofs that override any amount of evidence.
     func isProvablyOwned(_ item: ScannedItem) -> Bool {
+        // A helper without a Developer ID was built on this Mac; it has no app that could have been deleted.
+        if item.hasDeveloperIDSignature == false { return true }
         if let job = item.launchJob, job.associatedBundleIDs.contains(where: { index.isInstalled(bundleID: $0) }) { return true }
         // Same signing team as an installed app: helpers and launch-job programs can't fake this.
         if let team = item.signingTeamID, index.hasTeam(team) { return true }
@@ -154,7 +181,7 @@ public struct OrphanMatcher: Sendable {
     }
 
     /// Paths where "file not found" may mean "not mounted" or "not permitted" rather than "deleted".
-    static func isUnreliableLocation(_ path: String) -> Bool {
+    public static func isUnreliableLocation(_ path: String) -> Bool {
         if path.hasPrefix("/Volumes/") || path.hasPrefix("/Network/") { return true }
         let protectedFolders = ["/Documents/", "/Desktop/", "/Downloads/", "/Library/Mobile Documents/", "/Library/CloudStorage/"]
         return path.hasPrefix("/Users/") && protectedFolders.contains { path.contains($0) }

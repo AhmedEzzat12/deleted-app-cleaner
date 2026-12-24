@@ -7,6 +7,8 @@ public enum Scope: String, Sendable, Hashable, Codable {
 }
 
 public enum LeftoverKind: String, Sendable, Hashable, CaseIterable, Codable {
+    /// The app itself, when uninstalling.
+    case application
     case applicationSupport
     case caches
     case logs
@@ -23,9 +25,16 @@ public enum LeftoverKind: String, Sendable, Hashable, CaseIterable, Codable {
     case privilegedHelper
     case crashReport
     case packageReceipt
+    /// Quick Look, preference panes, input methods, audio units and similar bundles.
+    case plugIn
+    /// Per-user cache and temp folders under /private/var/folders.
+    case temporaryFiles
 
     public var displayName: String {
         switch self {
+        case .application: "Application"
+        case .plugIn: "Plug-ins"
+        case .temporaryFiles: "Temporary Files"
         case .applicationSupport: "Application Support"
         case .caches: "Caches"
         case .logs: "Logs"
@@ -44,6 +53,14 @@ public enum LeftoverKind: String, Sendable, Hashable, CaseIterable, Codable {
         case .packageReceipt: "Installer Receipts"
         }
     }
+
+    /// Folders where apps keep things you made or configured (documents, saves, accounts), not just caches.
+    public var mayHoldPersonalData: Bool {
+        [.applicationSupport, .containers, .groupContainers].contains(self)
+    }
+
+    /// Code that runs in the background, possibly on behalf of a security or VPN product.
+    public var isBackgroundService: Bool { isLaunchJob || self == .privilegedHelper }
 
     /// Launch jobs are unloaded from launchd before removal.
     public var isLaunchJob: Bool { self == .launchAgent || self == .launchDaemon }
@@ -112,6 +129,21 @@ public struct ReceiptInfo: Sendable, Hashable {
     }
 }
 
+/// Identifies one file-system object at one moment. A replaced or rewritten item no longer matches.
+public struct FileIdentity: Sendable, Hashable, Codable {
+    public var device: Int32
+    public var inode: UInt64
+    public var modifiedSeconds: Int
+
+    public init?(path: String) {
+        var info = stat()
+        guard lstat(path, &info) == 0 else { return nil }
+        device = info.st_dev
+        inode = info.st_ino
+        modifiedSeconds = info.st_mtimespec.tv_sec
+    }
+}
+
 /// Raw, disk-derived facts about one entry in a scanned location. Produced by the scanner, judged by `OrphanMatcher`.
 public struct ScannedItem: Sendable, Hashable {
     public var path: String
@@ -130,6 +162,13 @@ public struct ScannedItem: Sendable, Hashable {
     public var receipt: ReceiptInfo?
     /// Code-signing team of the item itself (helper tools) or of the program its launch job runs.
     public var signingTeamID: String?
+    /// The item could not be read completely (privacy prompt, time limit, unreadable folder), so recent use of it
+    /// can't be ruled out.
+    public var activityUnknown: Bool
+    /// Helper tools only: signed with a Developer ID. `false` means it was probably built on this Mac.
+    public var hasDeveloperIDSignature: Bool?
+    /// What was on disk at scan time; compared again before deleting.
+    public var identity: FileIdentity?
 
     public init(
         path: String,
@@ -142,7 +181,10 @@ public struct ScannedItem: Sendable, Hashable {
         declaredOwnerID: String? = nil,
         launchJob: LaunchJobInfo? = nil,
         receipt: ReceiptInfo? = nil,
-        signingTeamID: String? = nil
+        signingTeamID: String? = nil,
+        activityUnknown: Bool = false,
+        hasDeveloperIDSignature: Bool? = nil,
+        identity: FileIdentity? = nil
     ) {
         self.path = path
         self.kind = kind
@@ -155,6 +197,9 @@ public struct ScannedItem: Sendable, Hashable {
         self.launchJob = launchJob
         self.receipt = receipt
         self.signingTeamID = signingTeamID
+        self.activityUnknown = activityUnknown
+        self.hasDeveloperIDSignature = hasDeveloperIDSignature
+        self.identity = identity
     }
 
     public var name: String { (path as NSString).lastPathComponent }

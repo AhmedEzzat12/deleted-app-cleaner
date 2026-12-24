@@ -32,6 +32,8 @@ public struct InstalledAppIndex: Sendable {
     let bundleIDPrefixes: Set<String>
     /// Lowercased first two components of every installed bundle ID (`com.google`).
     let vendors: Set<String>
+    /// The company part of each vendor (`jetbrains`).
+    let vendorWords: Set<String>
     let teamIDs: Set<String>
     /// Normalized whole names, name words, bundle-ID components and extra (CLI/Homebrew) names.
     let nameKeys: Set<String>
@@ -41,6 +43,9 @@ public struct InstalledAppIndex: Sendable {
     let claimedContainers: Set<String>
 
     public let appCount: Int
+    /// An app being uninstalled. Its exact ID is free even if a companion app sits under it
+    /// (`com.googlecode.iterm2.iTermBrowserPlugin`), unless another copy is installed.
+    public var releasedID: String?
 
     /// Shortest app name used for prefix matching; shorter names match too much ("Arc", "Zed").
     static let minimumPrefixLength = 5
@@ -107,6 +112,7 @@ public struct InstalledAppIndex: Sendable {
         self.bundleIDs = ids
         self.bundleIDPrefixes = prefixes
         self.vendors = vendors
+        self.vendorWords = Set(vendors.compactMap { $0.split(separator: ".").last.map(String.init) })
         self.teamIDs = teams
         self.nameKeys = names
         self.appNames = appNames
@@ -118,6 +124,7 @@ public struct InstalledAppIndex: Sendable {
     /// or sits under one (`com.foo.bar.ShipIt` for `com.foo.bar`).
     public func isInstalled(bundleID key: String) -> Bool {
         let lowered = key.lowercased()
+        if lowered == releasedID?.lowercased(), !bundleIDs.contains(lowered) { return false }
         if bundleIDPrefixes.contains(lowered) { return true }
         let parts = lowered.split(separator: ".")
         guard parts.count > 2 else { return false }
@@ -129,7 +136,10 @@ public struct InstalledAppIndex: Sendable {
 
     public func hasInstalledApps(fromVendorOf key: String) -> Bool {
         guard let vendor = Self.vendor(of: key) else { return false }
-        return vendors.contains(vendor)
+        if vendors.contains(vendor) { return true }
+        // "jetbrains.iu.261" omits the "com." of com.jetbrains.intellij.
+        let first = vendor.split(separator: ".")[0]
+        return first.count >= 4 && !CandidateExtractor.tlds.contains(String(first)) && vendorWords.contains(String(first))
     }
 
     /// `vendor` is the lowercased two-component prefix, e.g. `com.macpaw`.

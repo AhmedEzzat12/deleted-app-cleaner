@@ -108,6 +108,15 @@ public struct SnapshotApp: Sendable, Hashable, Codable {
         self.teamID = teamID
         self.containers = containers
     }
+
+    /// Apps last seen on a drive that isn't mounted now. They count as installed: unplugged is not deleted.
+    public static func onUnmountedVolumes(_ previous: [SnapshotApp], isMounted: (String) -> Bool) -> [SnapshotApp] {
+        previous.filter { app in
+            let parts = app.path.split(separator: "/")
+            guard parts.count > 2, parts[0] == "Volumes" else { return false }
+            return !isMounted("/Volumes/\(parts[1])")
+        }
+    }
 }
 
 /// An app that a previous scan saw installed and a later scan found gone.
@@ -167,10 +176,13 @@ public struct DeletionLog: Sendable, Codable {
 
     /// Compares the previous snapshot with what is installed now. Apps that vanished are logged; apps that came
     /// back are dropped from the log. Apps on other volumes are never logged: an unmounted drive is not a deletion.
-    public func updated(previous: [SnapshotApp], index: InstalledAppIndex, now: Date) -> DeletionLog {
-        var records = self.records.filter { !index.isInstalled(bundleID: $0.bundleID) }
+    ///
+    /// An app whose folder still exists is never logged: mid-update its bundle can be briefly unreadable.
+    public func updated(previous: [SnapshotApp], index: InstalledAppIndex, now: Date,
+                        pathExists: (String) -> Bool = { _ in false }) -> DeletionLog {
+        var records = self.records.filter { !index.isInstalled(bundleID: $0.bundleID) && !pathExists($0.path) }
         let known = Set(records.map { $0.bundleID.lowercased() })
-        for app in previous where !app.path.hasPrefix("/Volumes/") && !index.isInstalled(bundleID: app.bundleID)
+        for app in previous where !app.path.hasPrefix("/Volumes/") && !pathExists(app.path) && !index.isInstalled(bundleID: app.bundleID)
             && !known.contains(app.bundleID.lowercased()) {
             records.append(DeletedAppRecord(bundleID: app.bundleID, name: app.name, path: app.path, noticedOn: now,
                                             teamID: app.teamID, containers: app.containers))
@@ -236,6 +248,11 @@ public struct CaskIndex: Sendable {
     }
 
     public var isEmpty: Bool { entries.isEmpty }
+
+    /// The cask that installs this app, if Homebrew has one.
+    public func token(forApp name: String, bundleID: String) -> String? {
+        entries.first { $0.apps.contains(name) && ($0.bundleIDs.isEmpty || $0.bundleIDs.contains(bundleID)) }?.token
+    }
 
     /// Casks that list `item` as something they leave behind.
     public func casks(for item: ScannedItem) -> [CaskEntry] {

@@ -31,6 +31,13 @@ public struct Evidence: Sendable, Hashable {
         case namePrefixOfInstalledApp
         /// A launch job's program is on a drive or folder that could not be checked.
         case unverifiableProgram
+        /// The item could not be read completely, so recent use can't be ruled out.
+        case activityUnknown
+        /// Belongs to a password manager, authenticator or wallet.
+        case sensitiveData
+
+        /// Signals that keep an item from being pre-checked, however strong the rest is.
+        public var capsConfidence: Bool { self == .activityUnknown || self == .sensitiveData }
 
         public var points: Int {
             switch self {
@@ -38,7 +45,7 @@ public struct Evidence: Sendable, Hashable {
             case .launchProgramMissing, .receiptAppGone, .caskLeftover: 3
             case .receiptFilesGone, .previouslyInstalled, .ownerNotInstalled: 2
             case .unknownTeam, .nameUnmatched, .smallReceiptFilesGone: 1
-            case .unverifiableProgram: 0
+            case .unverifiableProgram, .activityUnknown, .sensitiveData: 0
             case .vendorInstalled, .namePrefixOfInstalledApp: -2
             case .recentlyModified: -3
             }
@@ -57,7 +64,7 @@ public struct Evidence: Sendable, Hashable {
 
     /// "+3 Homebrew lists this as a leftover of Postman"
     public var summary: String {
-        let sign = points > 0 ? "+\(points)" : points < 0 ? "−\(-points)" : "±0"
+        let sign = points > 0 ? "+\(points)" : points < 0 ? "−\(-points)" : "!"
         return "\(sign) \(detail)"
     }
 

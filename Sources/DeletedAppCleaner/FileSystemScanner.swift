@@ -14,7 +14,8 @@ struct FileSystemScanner: Sendable {
     /// Kinds that hold other apps' sandboxed data, protected by "access data from other apps".
     static let protectedKinds: Set<LeftoverKind> = [.containers, .groupContainers, .applicationScripts]
 
-    func scan(matcher: OrphanMatcher, progress: @Sendable (String) -> Void) async -> [DeletedApp] {
+    /// Every entry of every location, before any judgement.
+    func candidates(progress: @Sendable (String) -> Void) -> [ScannedItem] {
         var candidates: [ScannedItem] = []
         for location in LeftoverLocations.all(home: home) {
             progress("Scanning \((location.path as NSString).abbreviatingWithTildeInPath)")
@@ -22,31 +23,40 @@ struct FileSystemScanner: Sendable {
         }
         progress("Checking installer receipts")
         candidates += ReceiptInspector.receipts()
+        return candidates
+    }
 
+    func orphans(in candidates: [ScannedItem], matcher: OrphanMatcher, progress: @Sendable (String) -> Void) async -> [DeletedApp] {
         // First pass without size/dates: cheap, drops everything installed or excluded.
         let orphans = candidates.filter { matcher.evaluate($0) != nil }
-
         progress("Measuring \(orphans.count) leftovers")
+        let measured = await measure(orphans)
+        // Second pass with modification dates, so recently used items get downgraded.
+        let index = matcher.index
+        return LeftoverGrouper.group(measured.compactMap(matcher.evaluate)) { !index.hasInstalledApps(vendor: $0) }
+    }
+
+    /// Adds sizes and dates, leaving them unknown where reading could trigger a privacy prompt.
+    func measure(_ items: [ScannedItem]) async -> [ScannedItem] {
         let measurable = hasFullDiskAccess
         let blocked = BlockedKinds()
-        let measured = await withTaskGroup(of: ScannedItem.self) { group in
-            for item in orphans {
+        return await withTaskGroup(of: ScannedItem.self) { group in
+            for item in items {
                 group.addTask {
                     // Size and dates stay unknown where opening the item could trigger a privacy prompt.
-                    guard measurable || !Self.protectedKinds.contains(item.kind), !blocked.contains(item.kind) else { return item }
+                    guard item.kind != .packageReceipt else { return item }
+                    var unread = item
+                    unread.activityUnknown = true
+                    guard measurable || !Self.protectedKinds.contains(item.kind), !blocked.contains(item.kind) else { return unread }
                     let result = await Self.measure(item, timeout: Self.measureTimeout)
-                    if result.size == nil, item.kind != .packageReceipt { blocked.insert(item.kind) }
-                    return result
+                    if result.size == nil { blocked.insert(item.kind) }
+                    return result.size == nil ? unread : result
                 }
             }
             var result: [ScannedItem] = []
             for await item in group { result.append(item) }
             return result
         }
-
-        // Second pass with modification dates, so recently used items get downgraded.
-        let index = matcher.index
-        return LeftoverGrouper.group(measured.compactMap(matcher.evaluate)) { !index.hasInstalledApps(vendor: $0) }
     }
 
     private func listItems(in location: LeftoverLocation) -> [ScannedItem] {
@@ -55,6 +65,8 @@ struct FileSystemScanner: Sendable {
         return names.compactMap { name -> ScannedItem? in
             let path = (location.path as NSString).appendingPathComponent(name)
             if let required = location.requiredExtensions, !required.contains((name as NSString).pathExtension) { return nil }
+
+            if location.identifiersOnly, !CandidateExtractor.isReverseDNS(name) { return nil }
 
             // lstat, not attributesOfItem: the latter also reads extended attributes, which inside another app's
             // data makes macOS stop the thread for an "access data from other apps" prompt.
@@ -65,6 +77,7 @@ struct FileSystemScanner: Sendable {
             if location.filesOnly, format == S_IFDIR { return nil }
 
             var item = ScannedItem(path: path, kind: location.kind, scope: location.scope, isSymlink: isSymlink)
+            item.identity = FileIdentity(path: path)
             if location.kind.isLaunchJob {
                 item.launchJob = Self.readLaunchJob(at: path)
                 item.displayNameHint = item.launchJob?.program.flatMap(Self.appName(inPath:))
@@ -75,6 +88,7 @@ struct FileSystemScanner: Sendable {
             }
             if location.kind == .privilegedHelper, format == S_IFREG {
                 item.signingTeamID = InstalledAppCollector.teamID(atPath: path)
+                item.hasDeveloperIDSignature = InstalledAppCollector.hasDeveloperIDSignature(atPath: path)
             }
             if hasFullDiskAccess, location.kind == .containers || location.kind == .groupContainers {
                 item.declaredOwnerID = Self.containerOwner(at: path)
@@ -101,7 +115,7 @@ struct FileSystemScanner: Sendable {
     static func readLaunchJob(at path: String) -> LaunchJobInfo? {
         guard let plist = NSDictionary(contentsOfFile: path) as? [String: Any] else { return nil }
         let label = plist["Label"] as? String
-        let program = (plist["Program"] as? String) ?? (plist["ProgramArguments"] as? [String])?.first
+        let program = LaunchTarget.resolve(program: plist["Program"] as? String, arguments: plist["ProgramArguments"] as? [String] ?? [])
         let associated = plist["AssociatedBundleIdentifiers"] as? [String]
             ?? (plist["AssociatedBundleIdentifiers"] as? String).map { [$0] } ?? []
         // Relative programs are resolved by launchd via PATH/BundleProgram; we can't judge them.
@@ -155,20 +169,24 @@ struct FileSystemScanner: Sendable {
             return (size, values?.contentModificationDate)
         }
 
+        final class Flag { var value = false }
+        let incomplete = Flag()  // some of it couldn't be read, so a recent change could have been missed
         var (total, newest) = sizeAndDate(url)
         if (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true,
-           let enumerator = FileManager.default.enumerator(at: url, includingPropertiesForKeys: Array(keys), options: [], errorHandler: { _, _ in true }) {
+           let enumerator = FileManager.default.enumerator(at: url, includingPropertiesForKeys: Array(keys), options: [],
+                                                          errorHandler: { _, _ in incomplete.value = true; return true }) {
             var visited = 0
             for case let child as URL in enumerator {
                 let (size, date) = sizeAndDate(child)
                 total += size
                 if let date, date > (newest ?? .distantPast) { newest = date }
                 visited += 1
-                if visited >= measureFileLimit { break }
+                if visited >= measureFileLimit { incomplete.value = true; break }
             }
         }
         item.size = total
         item.lastModified = newest
+        item.activityUnknown = incomplete.value
         return item
     }
 }

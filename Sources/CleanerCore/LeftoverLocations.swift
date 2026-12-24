@@ -9,13 +9,17 @@ public struct LeftoverLocation: Sendable, Hashable {
     public var requiredExtensions: Set<String>?
     /// When true, only files (not directories) are considered.
     public var filesOnly: Bool
+    /// When true, only reverse-DNS names are considered; everything else there is anonymous scratch data.
+    public var identifiersOnly: Bool
 
-    public init(kind: LeftoverKind, scope: Scope, path: String, requiredExtensions: Set<String>? = nil, filesOnly: Bool = false) {
+    public init(kind: LeftoverKind, scope: Scope, path: String, requiredExtensions: Set<String>? = nil, filesOnly: Bool = false,
+                identifiersOnly: Bool = false) {
         self.kind = kind
         self.scope = scope
         self.path = path
         self.requiredExtensions = requiredExtensions
         self.filesOnly = filesOnly
+        self.identifiersOnly = identifiersOnly
     }
 }
 
@@ -31,7 +35,17 @@ public enum LeftoverLocations {
         func system(_ kind: LeftoverKind, _ path: String, ext: Set<String>? = nil, filesOnly: Bool = false) -> LeftoverLocation {
             LeftoverLocation(kind: kind, scope: .system, path: path, requiredExtensions: ext, filesOnly: filesOnly)
         }
-        return [
+        let plugInFolders: [(String, Set<String>)] = [
+            ("QuickLook", ["qlgenerator"]), ("Spotlight", ["mdimporter"]), ("PreferencePanes", ["prefPane"]),
+            ("Services", ["service", "workflow"]), ("Input Methods", ["app"]), ("Internet Plug-Ins", ["plugin", "bundle"]),
+            ("Screen Savers", ["saver"]), ("Audio/Plug-Ins/Components", ["component"]), ("Audio/Plug-Ins/VST", ["vst"]),
+            ("Audio/Plug-Ins/VST3", ["vst3"]), ("Audio/Plug-Ins/HAL", ["driver"]),
+        ]
+        let plugIns = plugInFolders.flatMap { [user(.plugIn, $0.0, ext: $0.1), system(.plugIn, "/Library/" + $0.0, ext: $0.1)] }
+        let temporary = [_CS_DARWIN_USER_CACHE_DIR, _CS_DARWIN_USER_TEMP_DIR].compactMap(systemFolder).map {
+            LeftoverLocation(kind: .temporaryFiles, scope: .user, path: $0, identifiersOnly: true)
+        }
+        return plugIns + temporary + [
             user(.applicationSupport, "Application Support"),
             user(.caches, "Caches"),
             user(.logs, "Logs"),
@@ -54,6 +68,14 @@ public enum LeftoverLocations {
             system(.launchDaemon, "/Library/LaunchDaemons", ext: ["plist"], filesOnly: true),
             system(.privilegedHelper, "/Library/PrivilegedHelperTools"),
         ]
+    }
+
+    /// This user's folder under /private/var/folders, whose name differs on every Mac.
+    private static func systemFolder(_ name: Int32) -> String? {
+        var buffer = [CChar](repeating: 0, count: Int(PATH_MAX))
+        guard confstr(name, &buffer, buffer.count) > 0 else { return nil }
+        let path = String(decoding: buffer.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self)
+        return (path as NSString).standardizingPath
     }
 
     /// True when `path` is a direct child of a catalog location (or a receipt). Deletion refuses anything else.

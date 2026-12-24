@@ -60,6 +60,18 @@ final class AppModel {
         return Date().timeIntervalSince(scannedAt) > Self.resultLifetime
     }
 
+    enum Mode: Hashable { case leftovers, installed }
+    var mode: Mode = .leftovers
+    /// Third-party apps that can be uninstalled.
+    private(set) var installedApps: [SnapshotApp] = []
+    private var inventory: ScanInventory?
+    /// Path of the installed app being looked at.
+    var selectedInstalledPath: String? {
+        didSet { if selectedInstalledPath != oldValue { planUninstall() } }
+    }
+    /// The selected app and everything it would leave behind.
+    private(set) var uninstallPlan: DeletedApp?
+
     var selectedAppID: DeletedApp.ID?
     /// Paths of leftovers checked for cleaning.
     var checked: Set<String> = []
@@ -70,6 +82,15 @@ final class AppModel {
     /// Drives the clean confirmation dialog (kept here because @State needs an Xcode-only macro plugin).
     var isConfirmingClean = false
     var lastOutcome: DeletionOutcome?
+    /// Why the current results deserve extra care (nothing is pre-checked then).
+    private(set) var scanWarning: String?
+
+    var isShowingHistory = false {
+        didSet { if isShowingHistory { restoreMessage = nil } }
+    }
+    private(set) var history = CleanHistory()
+    private(set) var isRestoring = false
+    private(set) var restoreMessage: String?
 
     private let home = NSHomeDirectory()
     private static let ignoredKeysDefaultsKey = "ignoredOwnerKeys"
@@ -81,6 +102,7 @@ final class AppModel {
 
     init() {
         refreshPermissions()
+        history = HistoryStore(home: home).load()
     }
 
     // MARK: - Derived state
@@ -114,7 +136,15 @@ final class AppModel {
 
     /// Checked leftovers that are currently visible (filters hide, never silently clean).
     var checkedLeftovers: [Leftover] {
-        visibleApps.flatMap(\.leftovers).filter { checked.contains($0.id) }
+        let candidates = mode == .installed ? uninstallPlan?.leftovers ?? [] : visibleApps.flatMap(\.leftovers)
+        return candidates.filter { checked.contains($0.id) }
+    }
+
+    var visibleInstalledApps: [SnapshotApp] {
+        let query = searchText.trimmingCharacters(in: .whitespaces)
+        return query.isEmpty ? installedApps : installedApps.filter {
+            $0.name.localizedCaseInsensitiveContains(query) || $0.bundleID.localizedCaseInsensitiveContains(query)
+        }
     }
 
     var checkedSize: Int64 { checkedLeftovers.reduce(0) { $0 + ($1.item.size ?? 0) } }
@@ -122,6 +152,9 @@ final class AppModel {
     var checkedNeedsAdmin: Bool {
         checkedLeftovers.contains { $0.item.scope == .system || $0.item.kind == .packageReceipt }
     }
+
+    /// Checked items from folders that can hold things the user made, not just caches.
+    var checkedPersonalCount: Int { checkedLeftovers.filter(\.item.kind.mayHoldPersonalData).count }
 
     enum CheckState { case none, some, all }
 
@@ -158,8 +191,12 @@ final class AppModel {
             installedAppCount = index.appCount
             scannedAt = Date()
             apps = found
+            installedApps = result.installed
+            inventory = result.inventory
+            if installedApps.contains(where: { $0.path == selectedInstalledPath }) { planUninstall() } else { selectedInstalledPath = nil }
             // Pre-check only High confidence items (score ≥ 4).
-            checked = Set(found.flatMap(\.leftovers).filter { $0.confidence == .high }.map(\.id))
+            scanWarning = result.warning
+            checked = result.warning == nil ? Set(found.flatMap(\.leftovers).filter { $0.confidence == .high }.map(\.id)) : []
             if selectedAppID == nil || !found.contains(where: { $0.id == selectedAppID }) {
                 selectedAppID = found.first?.id
             }
@@ -177,6 +214,7 @@ final class AppModel {
     }
 
     func toggle(_ leftover: Leftover) {
+        guard leftover.item.kind != .application else { return }  // uninstalling always includes the app
         if checked.contains(leftover.id) { checked.remove(leftover.id) } else { checked.insert(leftover.id) }
     }
 
@@ -215,11 +253,14 @@ final class AppModel {
         phase = .cleaning
         let permanent = permanentDelete
         let service = DeletionService(home: home)
+        let appNames = Dictionary(apps.flatMap { app in app.leftovers.map { ($0.id, app.displayName) } }, uniquingKeysWith: { first, _ in first })
 
         Task {
             let outcome = await Task.detached(priority: .userInitiated) {
-                service.delete(targets, permanent: permanent)
+                service.delete(targets, appNames: appNames, permanent: permanent)
             }.value
+            history.add(CleanRecord(date: Date(), items: outcome.items))
+            HistoryStore(home: home).save(history)
 
             // A fast clean finishes while the confirmation dialog is still animating out, and SwiftUI drops a
             // sheet presented mid-dismissal. Give the dialog time to close first.
@@ -237,6 +278,132 @@ final class AppModel {
             lastOutcome = outcome
             phase = .ready
         }
+    }
+
+    // MARK: - Uninstall
+
+    private func planUninstall() {
+        uninstallPlan = nil
+        guard let inventory, let app = installedApps.first(where: { $0.path == selectedInstalledPath }) else { return }
+        let home = self.home
+        Task {
+            let plan = await Task.detached(priority: .userInitiated) {
+                await ScanPipeline.uninstallPlan(for: app, inventory: inventory, home: home)
+            }.value
+            guard selectedInstalledPath == app.path else { return }  // the user moved on
+            uninstallPlan = plan
+            let ids = plan.leftovers.map(\.id)
+            checked.subtract(ids)
+            checked.formUnion(plan.leftovers.filter { $0.confidence == .high }.map(\.id))
+        }
+    }
+
+    var selectedInstalledApp: SnapshotApp? { installedApps.first { $0.path == selectedInstalledPath } }
+
+    /// Things worth knowing before uninstalling this app here.
+    func uninstallNote(for app: SnapshotApp) -> String? {
+        if UninstallPlanner.needsVendorUninstaller(bundleID: app.bundleID) {
+            return "This product installs system services that only its own uninstaller removes cleanly. Use that instead if it has one."
+        }
+        if let token = inventory?.sources.casks.token(forApp: app.name, bundleID: app.bundleID),
+           ["/opt/homebrew/Caskroom", "/usr/local/Caskroom"].contains(where: { FileManager.default.fileExists(atPath: "\($0)/\(token)") }) {
+            return "Installed with Homebrew. Afterwards, run “brew uninstall --cask --force \(token)” so Homebrew forgets it too."
+        }
+        return nil
+    }
+
+    func uninstall() {
+        guard !resultsAreStale else {
+            scan()
+            return
+        }
+        let targets = checkedLeftovers
+        guard let app = selectedInstalledApp, phase == .ready, targets.first?.item.kind == .application else { return }
+        phase = .cleaning
+        let service = DeletionService(home: home)
+        let permanent = permanentDelete
+        Task {
+            var outcome = DeletionOutcome(permanent: permanent)
+            if await Self.quit(bundleID: app.bundleID) {
+                outcome = await Task.detached(priority: .userInitiated) {
+                    service.uninstall(targets, name: app.name, permanent: permanent)
+                }.value
+            } else {
+                outcome.failures = [.init(path: app.path, message: "\(app.name) is still running. Quit it and try again")]
+            }
+            history.add(CleanRecord(date: Date(), items: outcome.items))
+            HistoryStore(home: home).save(history)
+            try? await Task.sleep(for: .milliseconds(450))  // see clean()
+            if outcome.removed.contains(app.path) {
+                installedApps.removeAll { $0.path == app.path }
+                inventory?.apps.removeAll { $0.path == app.path || $0.path.hasPrefix(app.path + "/") }
+                selectedInstalledPath = nil
+            }
+            checked.subtract(outcome.removed)
+            lastOutcome = outcome
+            phase = .ready
+        }
+    }
+
+    /// Asks the app to quit, as ⌘Q would, so it can save. Returns false if it's still running after a few seconds.
+    private static func quit(bundleID: String) async -> Bool {
+        let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+        running.forEach { $0.terminate() }
+        for _ in 0..<50 where running.contains(where: { !$0.isTerminated }) {
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        return running.allSatisfy(\.isTerminated)
+    }
+
+    // MARK: - Restore
+
+    func restorableItems(in record: CleanRecord) -> [CleanedItem] { record.restorableItems(home: home) }
+
+    /// Whether the clean that just finished can be undone.
+    var canUndoLastClean: Bool {
+        guard let outcome = lastOutcome, !outcome.permanent, !outcome.items.isEmpty, let record = history.records.first else { return false }
+        return !restorableItems(in: record).isEmpty
+    }
+
+    func undoLastClean() {
+        guard let record = history.records.first else { return }
+        lastOutcome = nil
+        restore(record)
+        // The result belongs somewhere visible; same dismissal race as in clean().
+        Task {
+            try? await Task.sleep(for: .milliseconds(450))
+            let message = restoreMessage
+            isShowingHistory = true
+            restoreMessage = message
+        }
+    }
+
+    func restore(_ record: CleanRecord) {
+        guard !isRestoring else { return }
+        isRestoring = true
+        restoreMessage = nil
+        let service = RestoreService(home: home)
+        let items = restorableItems(in: record)
+        Task {
+            let outcome = await Task.detached(priority: .userInitiated) { service.restore(items) }.value
+            history.markRestored(outcome.restored, in: record.id)
+            HistoryStore(home: home).save(history)
+            isRestoring = false
+            restoreMessage = Self.describe(outcome, items: items)
+            // Restored items are leftovers again.
+            if !outcome.restored.isEmpty { scan() }
+        }
+    }
+
+    private static func describe(_ outcome: RestoreOutcome, items: [CleanedItem]) -> String {
+        var parts = ["Restored \(outcome.restored.count.counted("item"))."]
+        if let failure = outcome.failures.first {
+            parts.append("\(outcome.failures.count.counted("item")) not restored: \(failure.message.lowercasedFirst).")
+        }
+        if items.contains(where: { $0.kind.isLaunchJob && outcome.restored.contains($0.originalPath) }) {
+            parts.append("Background jobs start again after you log in or restart.")
+        }
+        return parts.joined(separator: " ")
     }
 
     // MARK: - Finder helpers

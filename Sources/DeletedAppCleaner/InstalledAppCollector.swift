@@ -7,6 +7,8 @@ struct InstalledAppCollector: Sendable {
     let home: String
     /// Bundle IDs of running apps, captured on the main actor by the caller.
     let runningBundleIDs: Set<String>
+    /// Apps last seen on drives that are unplugged now; they still count as installed.
+    var unmountedApps: [SnapshotApp] = []
 
     /// App folders walked directly, with the maximum depth to descend looking for `.app` bundles.
     private var appRoots: [(String, Int)] {
@@ -26,8 +28,14 @@ struct InstalledAppCollector: Sendable {
 
     struct Collected: Sendable {
         var index: InstalledAppIndex
-        /// Apps in the Applications folders, remembered between scans to notice deletions.
+        /// Apps in the Applications folders and on external drives, remembered between scans to notice deletions.
         var snapshot: [SnapshotApp]
+        /// Spotlight answered. Without it, apps outside the usual folders may be missing from the index.
+        var isComplete: Bool
+        /// What the index was built from, for planning uninstalls.
+        var apps: [InstalledApp]
+        var extraBundleIDs: Set<String>
+        var extraNames: Set<String>
     }
 
     func collect() -> Collected {
@@ -35,7 +43,8 @@ struct InstalledAppCollector: Sendable {
         for (root, depth) in appRoots {
             topLevelPaths.formUnion(findApps(in: root, maxDepth: depth))
         }
-        topLevelPaths.formUnion(spotlightApps())
+        let spotlight = spotlightApps()
+        topLevelPaths.formUnion(spotlight ?? [])
 
         var apps: [InstalledApp] = []
         var snapshot: [SnapshotApp] = []
@@ -47,17 +56,22 @@ struct InstalledAppCollector: Sendable {
             // System apps too: Apple apps declare containers outside com.apple (Shortcuts: group.is.workflow.my.app).
             let signing = Self.signingInfo(atPath: path)
             let first = apps.count
-            readBundleTree(at: path, signing: signing, apps: &apps, extraIDs: &extraIDs)
-            if apps.count > first, applicationFolders.contains(where: path.hasPrefix) {
+            readBundleTree(at: path, signing: signing, apps: &apps)
+            if apps.count > first, applicationFolders.contains(where: path.hasPrefix) || Self.isOnWritableExternalVolume(path) {
                 let app = apps[first]
                 snapshot.append(SnapshotApp(bundleID: app.bundleID, name: app.name ?? app.bundleID, path: path,
                                             teamID: signing.teamID, containers: signing.containers))
             }
         }
-        extraIDs.formUnion(launchdLabels())
+        extraIDs.formUnion(launchdLabels().subtracting(deadJobLabels()))
+        apps += unmountedApps.map {
+            InstalledApp(bundleID: $0.bundleID, name: $0.name, teamID: $0.teamID, path: $0.path, claimedContainers: $0.containers ?? [])
+        }
+        snapshot += unmountedApps
 
-        let index = InstalledAppIndex(apps: apps, extraBundleIDs: extraIDs, extraNames: commandAndPackageNames())
-        return Collected(index: index, snapshot: snapshot)
+        let names = commandAndPackageNames()
+        let index = InstalledAppIndex(apps: apps, extraBundleIDs: extraIDs, extraNames: names)
+        return Collected(index: index, snapshot: snapshot, isComplete: spotlight != nil, apps: apps, extraBundleIDs: extraIDs, extraNames: names)
     }
 
     // MARK: - App discovery
@@ -81,15 +95,23 @@ struct InstalledAppCollector: Sendable {
         return found
     }
 
-    private func spotlightApps() -> Set<String> {
+    /// Disk images are read-only and come and go; only real drives are worth remembering.
+    private static func isOnWritableExternalVolume(_ path: String) -> Bool {
+        guard path.hasPrefix("/Volumes/") else { return false }
+        let values = try? URL(fileURLWithPath: path).resourceValues(forKeys: [.volumeIsReadOnlyKey])
+        return values?.volumeIsReadOnly == false
+    }
+
+    /// `nil` when Spotlight failed or found nothing at all, which on a real Mac means it isn't working.
+    private func spotlightApps() -> Set<String>? {
         let result = Shell.run("/usr/bin/mdfind", ["-0", "kMDItemContentType == 'com.apple.application-bundle'"], timeout: 30)
-        guard result.status == 0 else { return [] }
-        return Set(result.output.split(separator: "\0").map(String.init).filter { !$0.isEmpty })
+        let paths = Set(result.output.split(separator: "\0").map(String.init).filter { !$0.isEmpty })
+        return result.status == 0 && !paths.isEmpty ? paths : nil
     }
 
     /// Reads a top-level bundle and every bundle nested anywhere inside it (helpers, login items, extensions,
     /// `Contents/Preferences/…app`), plus helper tool and embedded launchd plist names.
-    private func readBundleTree(at path: String, signing: SigningInfo, apps: inout [InstalledApp], extraIDs: inout Set<String>) {
+    private func readBundleTree(at path: String, signing: SigningInfo, apps: inout [InstalledApp]) {
         let teamID = signing.teamID
         if var app = Self.readBundle(at: path, teamID: teamID) {
             app.claimedContainers = signing.containers
@@ -110,10 +132,10 @@ struct InstalledAppCollector: Sendable {
                 if let nested = Self.readBundle(at: url.path, teamID: teamID) { apps.append(nested) }
             } else if parent == "LaunchServices" || (parent == "Helpers" && !name.contains(".")) {
                 // Privileged helper tools are plain executables named after their bundle ID.
-                extraIDs.insert(name)
+                apps.append(InstalledApp(bundleID: name, name: nil, teamID: teamID, path: url.path))
             } else if (parent == "LaunchAgents" || parent == "LaunchDaemons"), name.hasSuffix(".plist") {
                 // Jobs registered via SMAppService live inside the app.
-                extraIDs.insert(String(name.dropLast(".plist".count)))
+                apps.append(InstalledApp(bundleID: String(name.dropLast(".plist".count)), name: nil, teamID: teamID, path: url.path))
             }
         }
     }
@@ -154,6 +176,17 @@ struct InstalledAppCollector: Sendable {
         return SigningInfo(teamID: dict[kSecCodeInfoTeamIdentifier as String] as? String, containers: containers)
     }
 
+    /// Whether an executable carries a valid Developer ID signature. Development certificates and ad-hoc signatures,
+    /// which people use for tools they build themselves, don't count.
+    static func hasDeveloperIDSignature(atPath path: String) -> Bool {
+        var code: SecStaticCode?
+        var requirement: SecRequirement?
+        let rule = "anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13]"
+        guard SecStaticCodeCreateWithPath(URL(fileURLWithPath: path) as CFURL, [], &code) == errSecSuccess, let code,
+              SecRequirementCreateWithString(rule as CFString, [], &requirement) == errSecSuccess else { return false }
+        return SecStaticCodeCheckValidity(code, [], requirement) == errSecSuccess
+    }
+
     static func teamID(atPath path: String) -> String? {
         signingInfo(atPath: path).teamID
     }
@@ -167,6 +200,20 @@ struct InstalledAppCollector: Sendable {
         return Set(result.output.split(separator: "\n").dropFirst().compactMap { line in
             line.split(separator: "\t").last.map(String.init)
         })
+    }
+
+    /// Loaded jobs whose program is gone. launchd keeps listing them, and their label must not make the deleted app
+    /// that installed them look installed.
+    private func deadJobLabels() -> Set<String> {
+        var labels = Set<String>()
+        for folder in [(home as NSString).appendingPathComponent("Library/LaunchAgents"), "/Library/LaunchAgents", "/Library/LaunchDaemons"] {
+            for file in (try? FileManager.default.contentsOfDirectory(atPath: folder)) ?? [] where file.hasSuffix(".plist") {
+                guard let job = FileSystemScanner.readLaunchJob(at: "\(folder)/\(file)"), let label = job.label, let program = job.program,
+                      !job.programExists, !OrphanMatcher.isUnreliableLocation(program) else { continue }
+                labels.insert(label)
+            }
+        }
+        return labels
     }
 
     /// Command-line tools and Homebrew packages: they create Library folders too.
