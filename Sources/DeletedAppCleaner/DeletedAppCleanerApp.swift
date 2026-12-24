@@ -58,8 +58,9 @@ enum DryRun {
 struct DeletedAppCleanerApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     // Not @State: in the macOS 27 SDK @State is a macro whose plugin ships only with Xcode, and this project builds
-    // with Command Line Tools. The App value is created once, so a plain stored model is equivalent here.
+    // with Command Line Tools. The App value is created once, so plain stored objects are equivalent here.
     private let model = AppModel()
+    private let updater = UpdaterService()
 
     var body: some Scene {
         Window("Deleted App Cleaner", id: "main") {
@@ -67,6 +68,13 @@ struct DeletedAppCleanerApp: App {
                 .frame(minWidth: 920, minHeight: 560)
         }
         .commands {
+            CommandGroup(after: .appInfo) {
+                Button("Check for Updates…") { updater.checkForUpdates() }
+                    .disabled(!updater.isEnabled)
+                Toggle("Check for Updates Automatically",
+                       isOn: Binding(get: { updater.automaticallyChecks }, set: { updater.automaticallyChecks = $0 }))
+                    .disabled(!updater.isEnabled)
+            }
             CommandGroup(after: .newItem) {
                 Button("Scan Again") { model.scan() }
                     .keyboardShortcut("r")

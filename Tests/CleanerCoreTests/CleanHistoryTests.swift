@@ -15,6 +15,22 @@ struct CleanHistoryTests {
         #expect(!item(original, trash: "/Users/test/.Trash/../evil").isRestorable(home: home))
         #expect(!item(original, trash: "/tmp/evil").isRestorable(home: home))
         #expect(!item("/etc/sudoers.d/evil", trash: "/Users/test/.Trash/evil").isRestorable(home: home))
+
+        let app = CleanedItem(originalPath: "/Users/test/Applications/Foo.app", trashPath: "/Users/test/.Trash/Foo.app",
+                              size: 10, appName: "Foo", kind: .application, usedAdmin: false)
+        #expect(app.isRestorable(home: home))
+
+        let build = CleanedItem(originalPath: "/Users/test/Developer/proj/build/Foo.app", trashPath: "/Users/test/.Trash/Foo.app",
+                                size: 10, appName: "Foo", kind: .localBuild, usedAdmin: false)
+        #expect(build.isRestorable(home: home))
+
+        let archive = CleanedItem(originalPath: "/Users/test/Developer/proj/build/Foo.xcarchive", trashPath: "/Users/test/.Trash/Foo.xcarchive",
+                                  size: 10, appName: "Foo", kind: .xcodeArchive, usedAdmin: false)
+        #expect(archive.isRestorable(home: home))
+
+        let badBuild = CleanedItem(originalPath: "/Users/test/Developer/proj", trashPath: "/Users/test/.Trash/proj",
+                                   size: 10, appName: "Foo", kind: .localBuild, usedAdmin: false)
+        #expect(!badBuild.isRestorable(home: home))
     }
 
     @Test func historyIsNewestFirstAndForgetsRestoredItems() {

@@ -32,3 +32,11 @@ CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
+
+## Sparkle
+
+Auto-updates use [Sparkle](https://github.com/sparkle-project/Sparkle), distributed under the MIT License
+(Copyright (c) 2006–2013 Andy Matuschak, Copyright (c) 2009–2013 Elgato Systems GmbH,
+Copyright (c) 2011–2014 Kornel Lesiński, Copyright (c) 2015–2017 Mayur Pawashe,
+Copyright (c) 2014 C.W. Betts, Copyright (c) 2014 Petroules Corporation,
+Copyright (c) 2014 Big Nerd Ranch, and Sparkle Project contributors).
