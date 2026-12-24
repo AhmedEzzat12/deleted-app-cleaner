@@ -89,13 +89,17 @@ struct LocalBuildDetailView: View {
         if let app = model.selectedLocalBuildApp, let group = model.selectedLocalBuildGroup {
             VStack(spacing: 0) {
                 if let banner = bannerText(for: group) {
-                    Label(banner, systemImage: "info.circle")
-                        .font(.callout)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal)
-                        .padding(.vertical, 8)
-                        .background(.quaternary)
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Image(systemName: "info.circle")
+                            .foregroundStyle(.secondary)
+                        Text(banner)
+                            .font(.callout)
+                            .lineLimit(3)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal)
+                    .padding(.vertical, 8)
+                    .background(.quaternary)
                 }
                 LeftoverListView(app: app, model: model)
             }

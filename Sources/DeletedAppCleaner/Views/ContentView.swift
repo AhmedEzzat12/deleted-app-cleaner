@@ -145,7 +145,7 @@ struct SidebarView: View {
             if let warning = model.scanWarning, model.phase == .ready {
                 Label(warning, systemImage: "exclamationmark.triangle")
                     .font(.caption)
-                    .fixedSize(horizontal: false, vertical: true)
+                    .lineLimit(4)
             }
             Section {
                 ForEach(model.visibleApps) { app in

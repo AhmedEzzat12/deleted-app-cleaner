@@ -36,14 +36,18 @@ struct UninstallView: View {
         if let plan = model.uninstallPlan, let app = model.selectedInstalledApp {
             VStack(spacing: 0) {
                 if let note = model.uninstallNote(for: app) {
-                    Label(note, systemImage: "info.circle")
-                        .font(.callout)
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal)
-                        .padding(.vertical, 8)
-                        .background(.quaternary)
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Image(systemName: "info.circle")
+                            .foregroundStyle(.secondary)
+                        Text(note)
+                            .font(.callout)
+                            .textSelection(.enabled)
+                            .lineLimit(3)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal)
+                    .padding(.vertical, 8)
+                    .background(.quaternary)
                 }
                 LeftoverListView(app: plan, model: model)
             }
