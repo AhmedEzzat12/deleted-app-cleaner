@@ -161,6 +161,7 @@ enum ScanPipeline {
         var index: InstalledAppIndex
         var apps: [DeletedApp]
         var installed: [SnapshotApp]
+        var localBuilds: [LocalBuildGroup]
         var inventory: ScanInventory
         /// Why the results deserve extra care; nothing is pre-checked then.
         var warning: String?
@@ -185,17 +186,125 @@ enum ScanPipeline {
         var apps = await scanner.orphans(in: candidates, matcher: matcher, progress: progress)
         // Second opinion from LaunchServices, which knows apps Spotlight doesn't index.
         for position in apps.indices {
-            apps[position].leftovers.removeAll { !$0.item.kind.isLaunchJob && LiveApps.installedApp(for: $0.owner) != nil }
+            apps[position].leftovers.removeAll { !$0.item.kind.isLaunchJob && LiveApps.installedApp(for: $0.owner, home: home) != nil }
         }
         apps.removeAll { $0.leftovers.isEmpty }
         let warning = collected.isComplete ? nil
             : "Spotlight didn't respond, so apps in unusual folders may be missing from the comparison. Nothing is pre-selected."
         let inventory = ScanInventory(apps: collected.apps, extraBundleIDs: collected.extraBundleIDs, extraNames: collected.extraNames,
                                       candidates: candidates, safety: safety, sources: sources)
+        progress("Measuring \(collected.localBuildPaths.count) local builds")
+        let localBuilds = await collectLocalBuilds(from: collected, inventory: inventory, scanner: scanner, home: home, now: now)
         let installed = collected.snapshot
             .filter { $0.bundleID != AppStorage.bundleID && UninstallPlanner.isUninstallable(path: $0.path, bundleID: $0.bundleID, home: home) }
             .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-        return Result(index: collected.index, apps: apps, installed: installed, inventory: inventory, warning: warning)
+        return Result(index: collected.index, apps: apps, installed: installed, localBuilds: localBuilds,
+                      inventory: inventory, warning: warning)
+    }
+
+    /// Measures locally built copies (and optional enclosing build folders), groups them by app, and attaches
+    /// orphaned Library data for apps that have no real installed copy.
+    private static func collectLocalBuilds(from collected: InstalledAppCollector.Collected, inventory: ScanInventory,
+                                           scanner: FileSystemScanner, home: String, now: Date) async -> [LocalBuildGroup] {
+        guard !collected.localBuildPaths.isEmpty else { return [] }
+        let currentBundle = Bundle.main.bundlePath
+        var seenTargets = Set<String>()
+        struct RawCopy {
+            var bundleID: String
+            var name: String
+            var kind: LocalBuild
+            var item: ScannedItem
+            var buildFolderPath: String?
+            var teamID: String?
+            var containers: [String]
+        }
+        var rawCopies: [RawCopy] = []
+        var folderPaths = Set<String>()
+
+        for (appPath, kind) in collected.localBuildPaths {
+            guard let bundle = InstalledAppCollector.readBundle(at: appPath, teamID: nil) else { continue }
+            let signing = InstalledAppCollector.signingInfo(atPath: appPath)
+            let targetPath: String
+            let itemKind: LeftoverKind
+            var folderPath: String?
+            switch kind {
+            case .product:
+                targetPath = appPath
+                itemKind = .localBuild
+                if let folder = LocalBuild.buildFolder(for: appPath, home: home),
+                   folder != currentBundle, !currentBundle.hasPrefix(folder + "/") {
+                    folderPath = folder
+                }
+            case .archive:
+                guard let archivePath = LocalBuild.archiveBundlePath(for: appPath, home: home) else { continue }
+                targetPath = archivePath
+                itemKind = .xcodeArchive
+            }
+            guard seenTargets.insert(targetPath).inserted else { continue }
+            if let folderPath { folderPaths.insert(folderPath) }
+            let item = ScannedItem(path: targetPath, kind: itemKind, scope: .user, identity: FileIdentity(path: targetPath))
+            rawCopies.append(RawCopy(bundleID: bundle.bundleID, name: bundle.name ?? bundle.bundleID, kind: kind,
+                                     item: item, buildFolderPath: folderPath, teamID: signing.teamID, containers: signing.containers))
+        }
+
+        // Never offer a build folder that encloses an `.xcarchive`.
+        let archivePaths = rawCopies.filter { $0.kind == .archive }.map(\.item.path)
+        let safeFolderPaths = folderPaths.filter { folder in !archivePaths.contains { $0.hasPrefix(folder + "/") } }
+
+        let targetItems = rawCopies.map(\.item)
+        let folderItems = safeFolderPaths.sorted().map {
+            ScannedItem(path: $0, kind: .localBuild, scope: .user, identity: FileIdentity(path: $0))
+        }
+        let measured = await scanner.measure(targetItems + folderItems)
+        let measuredByPath = Dictionary(measured.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
+
+        let copies: [LocalBuildCopy] = rawCopies.map { raw in
+            let item = measuredByPath[raw.item.path] ?? raw.item
+            let folderItem = raw.buildFolderPath.flatMap { safeFolderPaths.contains($0) ? measuredByPath[$0] : nil }
+            return LocalBuildCopy(bundleID: raw.bundleID, name: raw.name, kind: raw.kind, item: item,
+                                  buildFolderItem: folderItem, teamID: raw.teamID, containers: raw.containers)
+        }
+
+        // First group without data, then measure & attach Library data for apps with no real installed copy.
+        let installedNamesByID = Dictionary(collected.snapshot.map { ($0.bundleID.lowercased(), $0.name) },
+                                            uniquingKeysWith: { first, _ in first })
+        var groups = LocalBuildGrouper.group(
+            copies,
+            isInstalled: { id in
+                collected.index.isInstalled(bundleID: id)
+                    || LiveApps.installedApp(for: .bundleID(id), home: home) != nil
+            },
+            installedName: { installedNamesByID[$0.lowercased()] }
+        )
+
+        for index in groups.indices where !groups[index].hasInstalledCopy {
+            let group = groups[index]
+            let records = group.copies.filter { !$0.bundleID.lowercased().hasSuffix(".xctrunner") }.map { copy in
+                DeletedAppRecord(bundleID: copy.bundleID, name: copy.name, path: copy.item.path,
+                                 noticedOn: now, teamID: copy.teamID, containers: copy.containers)
+            }
+            guard let primary = group.copies.first, !records.isEmpty else { continue }
+            let synthetic = SnapshotApp(bundleID: group.bundleID, name: group.displayName,
+                                        path: primary.item.path, teamID: primary.teamID, containers: primary.containers)
+            var sources = inventory.sources
+            sources.deletionLog = DeletionLog(records: records)
+            let dataMatcher = OrphanMatcher(index: collected.index, safety: inventory.safety, sources: sources, now: now)
+            let owned = UninstallPlanner.leftovers(of: synthetic, in: inventory.candidates, matcher: dataMatcher)
+                .filter { !$0.item.kind.isLaunchJob && LiveApps.installedApp(for: $0.owner, home: home) == nil }
+                .map(\.item)
+            guard !owned.isEmpty else { continue }
+            let measuredData = await scanner.measure(owned)
+            groups[index].appData = UninstallPlanner.leftovers(of: synthetic, in: measuredData, matcher: dataMatcher).map { leftover in
+                var item = leftover
+                // Never pre-check test-build Library data by default: the developer may still want their local state.
+                item.confidence = min(item.confidence, .medium)
+                item.reason = "Data left by local builds of \(group.displayName) (no installed copy)"
+                item.evidence = item.evidence.filter { $0.kind != .confirmedDeleted }
+                item.evidence.insert(Evidence(.ownerNotInstalled, item.reason), at: 0)
+                return item
+            }
+        }
+        return groups
     }
 
     /// The app and everything it would leave behind, as one group. The app itself is the first item.

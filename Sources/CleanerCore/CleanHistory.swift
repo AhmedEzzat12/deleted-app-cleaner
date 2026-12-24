@@ -28,7 +28,8 @@ public struct CleanedItem: Sendable, Hashable, Codable, Identifiable {
         guard let trashPath, !trashPath.split(separator: "/").contains("..") else { return false }
         return (trashPath as NSString).deletingLastPathComponent == (home as NSString).appendingPathComponent(".Trash")
             && (LeftoverLocations.isDeletable(path: originalPath, home: home)
-                || kind == .application && UninstallPlanner.isUninstallable(path: originalPath, bundleID: "", home: home))
+                || kind == .application && UninstallPlanner.isUninstallable(path: originalPath, bundleID: "", home: home)
+                || (kind == .localBuild || kind == .xcodeArchive) && LocalBuild.isDeletable(path: originalPath, kind: kind, home: home))
     }
 }
 

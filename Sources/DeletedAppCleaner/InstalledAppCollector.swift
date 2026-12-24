@@ -36,6 +36,8 @@ struct InstalledAppCollector: Sendable {
         var apps: [InstalledApp]
         var extraBundleIDs: Set<String>
         var extraNames: Set<String>
+        /// Locally built `.app` copies (products and `.xcarchive` apps), excluded from `index`.
+        var localBuildPaths: [(path: String, kind: LocalBuild)]
     }
 
     func collect() -> Collected {
@@ -46,12 +48,29 @@ struct InstalledAppCollector: Sendable {
         let spotlight = spotlightApps()
         topLevelPaths.formUnion(spotlight ?? [])
 
+        // Discover local builds Spotlight skips (hidden `.build` folders, DerivedData, Archives).
+        var buildCandidates = findLocalBuildApps()
+        var installedPaths = Set<String>()
+        for path in topLevelPaths {
+            if LocalBuild.classify(path: path, home: home) != nil {
+                buildCandidates.insert(path)
+            } else {
+                installedPaths.insert(path)
+            }
+        }
+
+        let currentBundle = Bundle.main.bundlePath
+        let localBuildPaths: [(path: String, kind: LocalBuild)] = buildCandidates.sorted().compactMap { path in
+            guard path != currentBundle, let kind = LocalBuild.classify(path: path, home: home) else { return nil }
+            return (path, kind)
+        }
+
         var apps: [InstalledApp] = []
         var snapshot: [SnapshotApp] = []
         var extraIDs = runningBundleIDs
         let applicationFolders = ["/Applications/", (home as NSString).appendingPathComponent("Applications") + "/"]
         // Drop apps nested inside other found apps; the tree walk covers them.
-        let roots = topLevelPaths.filter { path in !topLevelPaths.contains { path.hasPrefix($0 + "/") } }
+        let roots = installedPaths.filter { path in !installedPaths.contains { path.hasPrefix($0 + "/") } }
         for path in roots.sorted() {
             // System apps too: Apple apps declare containers outside com.apple (Shortcuts: group.is.workflow.my.app).
             let signing = Self.signingInfo(atPath: path)
@@ -71,24 +90,70 @@ struct InstalledAppCollector: Sendable {
 
         let names = commandAndPackageNames()
         let index = InstalledAppIndex(apps: apps, extraBundleIDs: extraIDs, extraNames: names)
-        return Collected(index: index, snapshot: snapshot, isComplete: spotlight != nil, apps: apps, extraBundleIDs: extraIDs, extraNames: names)
+        return Collected(index: index, snapshot: snapshot, isComplete: spotlight != nil, apps: apps,
+                         extraBundleIDs: extraIDs, extraNames: names, localBuildPaths: localBuildPaths)
     }
 
     // MARK: - App discovery
 
-    private func findApps(in root: String, maxDepth: Int) -> Set<String> {
+    /// Finds `.app` bundles inside Xcode DerivedData, Archives, and project `build`/`.build` folders.
+    /// Spotlight skips hidden `.build` directories and often excludes `DerivedData`.
+    private func findLocalBuildApps() -> Set<String> {
+        var found = Set<String>()
+        let fm = FileManager.default
+        let xcodeRoot = (home as NSString).appendingPathComponent("Library/Developer/Xcode")
+        found.formUnion(findApps(in: "\(xcodeRoot)/DerivedData", maxDepth: 6, skipHidden: false))
+        found.formUnion(findApps(in: "\(xcodeRoot)/Archives", maxDepth: 5, skipHidden: false))
+
+        let devRoots = ["Developer", "Projects", "Code", "Workspace", "src", "repos"]
+            .map { (home as NSString).appendingPathComponent($0) }
+            .filter { fm.fileExists(atPath: $0) }
+        let skippedProjectDirs: Set<String> = [
+            ".git", "node_modules", "SourcePackages", "Pods", "Carthage", "checkouts", "artifacts", "sparkle-tools",
+        ]
+        for devRoot in devRoots {
+            guard let projects = try? fm.contentsOfDirectory(atPath: devRoot) else { continue }
+            for project in projects where !project.hasPrefix(".") && !skippedProjectDirs.contains(project) {
+                let projectPath = (devRoot as NSString).appendingPathComponent(project)
+                for buildDir in ["build", ".build"] {
+                    let candidate = (projectPath as NSString).appendingPathComponent(buildDir)
+                    var isDir: ObjCBool = false
+                    if fm.fileExists(atPath: candidate, isDirectory: &isDir), isDir.boolValue {
+                        found.formUnion(findApps(in: candidate, maxDepth: 6, skipHidden: false,
+                                                 skipDirectories: skippedProjectDirs))
+                    }
+                }
+            }
+        }
+        return found
+    }
+
+    private func findApps(in root: String, maxDepth: Int, skipHidden: Bool = true,
+                          skipDirectories: Set<String> = []) -> Set<String> {
         let rootURL = URL(fileURLWithPath: root)
+        var options: FileManager.DirectoryEnumerationOptions = [.skipsPackageDescendants]
+        if skipHidden { options.insert(.skipsHiddenFiles) }
         guard let enumerator = FileManager.default.enumerator(
             at: rootURL, includingPropertiesForKeys: [.isDirectoryKey],
-            options: [.skipsPackageDescendants, .skipsHiddenFiles], errorHandler: { _, _ in true }
+            options: options, errorHandler: { _, _ in true }
         ) else { return [] }
 
         var found = Set<String>()
         for case let url as URL in enumerator {
-            if url.pathExtension == "app" {
+            let ext = url.pathExtension
+            if ext == "app" {
                 found.insert(url.path)
                 enumerator.skipDescendants()
-            } else if enumerator.level >= maxDepth {
+            } else if ext == "xcarchive" {
+                // `.xcarchive` is a package, so `.skipsPackageDescendants` wouldn't descend into it; peek inside Products/Applications.
+                let appsDir = url.appendingPathComponent("Products/Applications")
+                if let children = try? FileManager.default.contentsOfDirectory(atPath: appsDir.path) {
+                    for child in children where child.hasSuffix(".app") {
+                        found.insert(appsDir.appendingPathComponent(child).path)
+                    }
+                }
+                enumerator.skipDescendants()
+            } else if ext == "framework" || skipDirectories.contains(url.lastPathComponent) || enumerator.level >= maxDepth {
                 enumerator.skipDescendants()
             }
         }

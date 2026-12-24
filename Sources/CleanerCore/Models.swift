@@ -9,6 +9,10 @@ public enum Scope: String, Sendable, Hashable, Codable {
 public enum LeftoverKind: String, Sendable, Hashable, CaseIterable, Codable {
     /// The app itself, when uninstalling.
     case application
+    /// A locally built `.app` copy (or its build folder) from Xcode / SwiftPM / build scripts.
+    case localBuild
+    /// An `.xcarchive` bundle (shipped binary + debug symbols). Kept separate and never pre-selected.
+    case xcodeArchive
     case applicationSupport
     case caches
     case logs
@@ -33,6 +37,8 @@ public enum LeftoverKind: String, Sendable, Hashable, CaseIterable, Codable {
     public var displayName: String {
         switch self {
         case .application: "Application"
+        case .localBuild: "Local Builds"
+        case .xcodeArchive: "Xcode Archives"
         case .plugIn: "Plug-ins"
         case .temporaryFiles: "Temporary Files"
         case .applicationSupport: "Application Support"

@@ -19,9 +19,9 @@ struct DeletionOutcome: Sendable {
 
 /// Asks LaunchServices directly whether an app exists, independent of the Spotlight-based scan.
 enum LiveApps {
-    /// The app owning `owner`, if it is on disk now and not in the Trash.
+    /// The app owning `owner`, if it is on disk now and not in the Trash or a local build folder.
     /// - Parameter ignoring: folder prefix whose copies don't count, such as an updater's staging area.
-    static func installedApp(for owner: OwnerKey, ignoring: String? = nil) -> URL? {
+    static func installedApp(for owner: OwnerKey, home: String = NSHomeDirectory(), ignoring: String? = nil) -> URL? {
         let id: String
         switch owner {
         case .bundleID(let bundleID): id = bundleID
@@ -33,7 +33,12 @@ enum LiveApps {
         var parts = id.split(separator: ".")
         repeat {
             let urls = NSWorkspace.shared.urlsForApplications(withBundleIdentifier: parts.joined(separator: "."))
-            if let url = urls.first(where: { !$0.path.contains("/.Trash/") && !(ignoring.map($0.path.hasPrefix) ?? false) && FileManager.default.fileExists(atPath: $0.path) }) {
+            if let url = urls.first(where: {
+                !$0.path.contains("/.Trash/")
+                    && !(ignoring.map($0.path.hasPrefix) ?? false)
+                    && LocalBuild.classify(path: $0.path, home: home) == nil
+                    && FileManager.default.fileExists(atPath: $0.path)
+            }) {
                 return url
             }
             parts.removeLast()
@@ -132,9 +137,25 @@ struct DeletionService: Sendable {
                   InstalledAppCollector.readBundle(at: item.path, teamID: nil)?.bundleID == id else { return "Refused: not an app that can be uninstalled" }
             return nil
         }
+        if item.kind == .localBuild || item.kind == .xcodeArchive {
+            guard LocalBuild.isDeletable(path: item.path, kind: item.kind, home: home) else {
+                return "Refused: not a recognized local build"
+            }
+            let current = Bundle.main.bundlePath
+            if item.path == current || current.hasPrefix(item.path + "/") {
+                return "Kept: this is the currently running copy of Deleted App Cleaner"
+            }
+            var info = stat()
+            if lstat(item.path, &info) == 0, info.st_mode & S_IFMT == S_IFLNK { return "Kept: it is a symbolic link" }
+            let running = NSWorkspace.shared.runningApplications.compactMap { $0.bundleURL?.path }
+            if running.contains(where: { $0 == item.path || $0.hasPrefix(item.path + "/") }) {
+                return "Kept: a build inside this folder is currently running"
+            }
+            return nil
+        }
         guard LeftoverLocations.isDeletable(path: item.path, home: home) else { return "Refused: not inside a scanned location" }
         let library = (home as NSString).appendingPathComponent("Library") + "/"
-        if let app = LiveApps.installedApp(for: leftover.owner, ignoring: uninstalling ? library : nil) {
+        if let app = LiveApps.installedApp(for: leftover.owner, home: home, ignoring: uninstalling ? library : nil) {
             return "Kept: \(app.deletingPathExtension().lastPathComponent) is installed"
         }
         // Rewritten or replaced since the scan means something is using it. (lstat only: no privacy prompts.)

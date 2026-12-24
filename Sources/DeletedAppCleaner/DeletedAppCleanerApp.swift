@@ -5,7 +5,7 @@ import SwiftUI
 @main
 enum Entry {
     @MainActor static func main() {
-        guard CommandLine.arguments.contains(where: ["--list", "--plan"].contains) else {
+        guard CommandLine.arguments.contains(where: ["--list", "--plan", "--builds"].contains) else {
             DeletedAppCleanerApp.main()
             return
         }
@@ -36,6 +36,9 @@ enum DryRun {
             for app in result.installed where name == nil || app.name.localizedCaseInsensitiveContains(name!) {
                 apps.append(await ScanPipeline.uninstallPlan(for: app, inventory: result.inventory, home: home))
             }
+        } else if CommandLine.arguments.contains("--builds") {
+            let folders = CommandLine.arguments.contains("--folders")
+            apps = result.localBuilds.map { $0.asDeletedApp(includeBuildFolders: folders) }
         }
         print("Installed bundles indexed: \(index.appCount)")
         print("Full Disk Access: \(PermissionChecker.hasFullDiskAccess(home: home))")
