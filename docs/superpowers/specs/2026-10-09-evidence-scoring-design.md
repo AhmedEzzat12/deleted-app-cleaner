@@ -70,3 +70,26 @@ now live in a helper/launchd folder give no evidence.
 | Pre-checked (High) | — | 4 |
 
 Every item shown by default belongs to an app verified absent from disk.
+
+## Later additions (v2.1+)
+
+- **Keep on doubt:** unreadable/timed-out measurements (`activityUnknown`) and sensitive data (password managers,
+  authenticators, wallets) cap confidence at Medium so they are never pre-checked. Security/MDM/VPN background
+  services and non-Developer-ID helpers are excluded outright. Unmounted external volumes stay counted as installed;
+  mid-update apps whose bundle path still exists are not logged as deleted; every item's `FileIdentity` (device,
+  inode, mtime) and LaunchServices state are re-checked right before deletion.
+- **Additional locations:** user/system plug-in directories (requiring positive evidence beyond mere absence) and
+  per-user temp/cache folders under `/private/var/folders` (reverse-DNS names only).
+- **Undo & Clean History:** `CleanHistory` + `RestoreService` record Trash destinations and restore trashed items
+  (user items, admin items, receipts, uninstalled apps, and local builds) after validating paths stay inside
+  `~/.Trash` and recognized targets.
+- **Installed Apps uninstaller:** `UninstallPlanner` reuses `OrphanMatcher` by projecting the selected app out of
+  `ScanInventory` and synthesizing a `DeletedAppRecord`, preserving anything shared with another installed app.
+  `CaskIndex` splits literal paths into an O(1) map and `CandidateExtractor` uses UTF-8 byte checks, cutting full
+  scans from ~14s to ~7.5s and planning all installed apps in ~12s with zero cross-app overlaps.
+- **Local Builds:** `LocalBuild` classifies `.app` bundles under `build`, `.build`, and `DerivedData` as `.product`
+  and `.xcarchive` bundles as `.archive` (ignoring installed apps, nested bundles, and dependency folders). Local
+  builds are excluded from `InstalledAppIndex` and `LiveApps`, grouped by app (merging copies sharing a build
+  folder), and cleaned either as `.app` copies (default) or enclosing derived-data/xcodebuild folders (never
+  touching sibling `.xcarchive` bundles). Test-build Library data is attached (capped at Medium) only when no real
+  copy of the app is installed.
