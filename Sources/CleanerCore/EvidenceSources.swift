@@ -139,15 +139,18 @@ public struct DeletedAppRecord: Sendable, Hashable, Codable {
     }
 
     /// The record's app provably owned `item`: one of its entitled containers, or signed by its team.
-    func owns(_ item: ScannedItem) -> Bool {
+    func owns(_ item: ScannedItem, owner: OwnerKey) -> Bool {
         if let team = teamID?.uppercased() {
             if item.signingTeamID?.uppercased() == team { return true }
-            if case .teamGroup(let itemTeam, _)? = CandidateExtractor.ownerKey(for: item), itemTeam.uppercased() == team { return true }
+            if case .teamGroup(let itemTeam, _) = owner, itemTeam.uppercased() == team { return true }
         }
-        let owned = Set((containers ?? []).map { $0.lowercased() })
+        guard let containers, !containers.isEmpty else { return false }
         let name = item.name.lowercased()
-        return owned.contains(name) || owned.contains("group." + name)
-            || item.declaredOwnerID.map { owned.contains($0.lowercased()) } == true
+        let declared = item.declaredOwnerID?.lowercased()
+        return containers.contains { raw in
+            let container = raw.lowercased()
+            return container == name || container == "group." + name || container == declared
+        }
     }
 }
 
@@ -160,7 +163,7 @@ public struct DeletionLog: Sendable, Codable {
 
     /// The vanished app that owned `item`: by what it owned (containers, team), then by bundle ID or name.
     public func record(for item: ScannedItem, owner: OwnerKey) -> DeletedAppRecord? {
-        records.first { $0.owns(item) } ?? record(for: owner)
+        records.first { $0.owns(item, owner: owner) } ?? record(for: owner)
     }
 
     public func record(for owner: OwnerKey) -> DeletedAppRecord? {
@@ -222,13 +225,18 @@ public struct CaskEntry: Sendable, Hashable, Codable {
 
 public struct CaskIndex: Sendable {
     let entries: [CaskEntry]
-    /// Lowercased parent directory → (lowercased last-component pattern, entry index).
-    private let patternsByParent: [String: [(pattern: String, entry: Int)]]
+    /// Lowercased parent directory → lowercased literal name → entry indices (O(1) for the ~90% non-glob paths).
+    private let exactByParent: [String: [String: [Int]]]
+    /// Lowercased parent directory → (lowercased glob pattern, entry index).
+    private let globsByParent: [String: [(pattern: String, entry: Int)]]
     private let entriesByLabel: [String: [Int]]
+    private let home: String
 
     public init(entries: [CaskEntry], home: String) {
         self.entries = entries
-        var byParent: [String: [(String, Int)]] = [:]
+        self.home = home
+        var exact: [String: [String: [Int]]] = [:]
+        var globs: [String: [(String, Int)]] = [:]
         var byLabel: [String: [Int]] = [:]
         for (index, entry) in entries.enumerated() {
             for raw in entry.paths {
@@ -237,17 +245,31 @@ public struct CaskIndex: Sendable {
                 let pattern = (path as NSString).lastPathComponent.lowercased()
                 // Only item-level patterns in a literal folder, with enough literal text to be specific.
                 guard !Self.hasGlob(parent), Self.literalCount(pattern) >= 4 else { continue }
-                byParent[parent, default: []].append((pattern, index))
+                if Self.hasGlob(pattern) {
+                    globs[parent, default: []].append((pattern, index))
+                } else {
+                    exact[parent, default: [:]][pattern, default: []].append(index)
+                }
             }
             for label in entry.labels {
                 byLabel[label.lowercased(), default: []].append(index)
             }
         }
-        self.patternsByParent = byParent
+        self.exactByParent = exact
+        self.globsByParent = globs
         self.entriesByLabel = byLabel
     }
 
     public var isEmpty: Bool { entries.isEmpty }
+
+    /// A smaller index containing only casks tied to the given bundle IDs (for fast deletion-log lookups).
+    func filtered(forDeleted records: [DeletedAppRecord]) -> CaskIndex {
+        guard !records.isEmpty, !entries.isEmpty else { return CaskIndex(entries: [], home: home) }
+        let matching = entries.filter { entry in
+            entry.bundleIDs.contains { id in records.contains { OwnerLookup.key(id, isUnder: $0.bundleID) } }
+        }
+        return CaskIndex(entries: matching, home: home)
+    }
 
     /// The cask that installs this app, if Homebrew has one.
     public func token(forApp name: String, bundleID: String) -> String? {
@@ -256,14 +278,20 @@ public struct CaskIndex: Sendable {
 
     /// Casks that list `item` as something they leave behind.
     public func casks(for item: ScannedItem) -> [CaskEntry] {
+        guard !entries.isEmpty else { return [] }
         var hits = Set<Int>()
         let parent = (item.path as NSString).deletingLastPathComponent.lowercased()
         let name = item.name.lowercased()
-        for (pattern, entry) in patternsByParent[parent] ?? [] where fnmatch(pattern, name, 0) == 0 {
-            hits.insert(entry)
+        if let exactHits = exactByParent[parent]?[name] {
+            hits.formUnion(exactHits)
         }
-        if let label = item.launchJob?.label?.lowercased() {
-            hits.formUnion(entriesByLabel[label] ?? [])
+        if let patterns = globsByParent[parent] {
+            for (pattern, entry) in patterns where fnmatch(pattern, name, 0) == 0 {
+                hits.insert(entry)
+            }
+        }
+        if let label = item.launchJob?.label?.lowercased(), let labelHits = entriesByLabel[label] {
+            hits.formUnion(labelHits)
         }
         return hits.sorted().map { entries[$0] }
     }

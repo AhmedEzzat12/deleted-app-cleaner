@@ -100,13 +100,32 @@ public enum CandidateExtractor {
     }
 
     public static func isReverseDNS(_ name: String) -> Bool {
-        guard !name.contains(" ") else { return false }
-        let parts = name.split(separator: ".", omittingEmptySubsequences: false)
-        guard parts.count >= 2, parts.allSatisfy({ !$0.isEmpty }) else { return false }
-        guard let first = parts.first?.first, first.isLetter else { return false }
-        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
-        guard parts.allSatisfy({ $0.unicodeScalars.allSatisfy(allowed.contains) }) else { return false }
-        if parts.count == 2 { return tlds.contains(parts[0].lowercased()) }
+        let bytes = Array(name.utf8)
+        guard !bytes.isEmpty else { return false }
+        let first = bytes[0]
+        guard (first >= 65 && first <= 90) || (first >= 97 && first <= 122) else { return false }
+
+        var parts = 1
+        var partLen = 0
+        var firstDot = -1
+        for i in 0..<bytes.count {
+            let b = bytes[i]
+            if b == 46 { // '.'
+                guard partLen > 0 else { return false }
+                if firstDot < 0 { firstDot = i }
+                parts += 1
+                partLen = 0
+            } else if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 95 {
+                partLen += 1
+            } else {
+                return false
+            }
+        }
+        guard partLen > 0, parts >= 2 else { return false }
+        if parts == 2 {
+            let tld = String(decoding: bytes[0..<firstDot], as: UTF8.self).lowercased()
+            return tlds.contains(tld)
+        }
         return true
     }
 
@@ -125,10 +144,25 @@ public enum CandidateExtractor {
     /// Ten-character Apple team ID prefix (`UBF8T346G9.`), if present.
     static func teamPrefix(of name: String) -> String? {
         // "TEAMID.rest", or Adobe's glued "TEAMIDcom.vendor.rest".
-        guard let match = name.firstMatch(of: #/^([A-Z0-9]{10})(?:\.|(?=(?:com|org|net|io)\.))/#) else { return nil }
-        let team = String(match.output.1)
-        // Team IDs contain at least one digit; avoids treating e.g. "COMPANYNAME.x" as a team.
-        return team.contains(where: \.isNumber) ? team : nil
+        let bytes = Array(name.utf8)
+        guard bytes.count >= 11 else { return nil }
+        var hasDigit = false
+        for i in 0..<10 {
+            let b = bytes[i]
+            if b >= 48 && b <= 57 {
+                hasDigit = true
+            } else if !(b >= 65 && b <= 90) {
+                return nil
+            }
+        }
+        guard hasDigit else { return nil }
+        if bytes[10] != 46 { // '.'
+            let rest = name.utf8.dropFirst(10)
+            let matchesGlued = rest.starts(with: "com.".utf8) || rest.starts(with: "org.".utf8)
+                || rest.starts(with: "net.".utf8) || rest.starts(with: "io.".utf8)
+            guard matchesGlued else { return nil }
+        }
+        return String(decoding: bytes[0..<10], as: UTF8.self)
     }
 
     static func stripTrailingHostIdentifier(_ name: String) -> String {
@@ -139,6 +173,17 @@ public enum CandidateExtractor {
     }
 
     static func isUUID(_ text: String) -> Bool {
-        text.wholeMatch(of: #/[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}/#) != nil
+        let bytes = Array(text.utf8)
+        guard bytes.count == 36 else { return false }
+        for i in 0..<36 {
+            let b = bytes[i]
+            if i == 8 || i == 13 || i == 18 || i == 23 {
+                guard b == 45 else { return false } // '-'
+            } else {
+                let hex = (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+                guard hex else { return false }
+            }
+        }
+        return true
     }
 }

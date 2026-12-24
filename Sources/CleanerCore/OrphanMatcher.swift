@@ -13,6 +13,8 @@ public struct OrphanMatcher: Sendable {
     public var now: Date
     /// Name-based leftovers modified more recently than this count against being a leftover.
     public var recentActivityWindow: TimeInterval
+    /// Subset of `sources.casks` tied to apps in `sources.deletionLog`, avoiding full-index scans per candidate.
+    private let deletedCasks: CaskIndex
 
     public static let defaultRecentActivityWindow: TimeInterval = 30 * 24 * 60 * 60
     /// Receipts listing fewer files than this are too thin to count fully.
@@ -25,6 +27,7 @@ public struct OrphanMatcher: Sendable {
         self.sources = sources
         self.now = now
         self.recentActivityWindow = recentActivityWindow
+        self.deletedCasks = sources.casks.filtered(forDeleted: sources.deletionLog.records)
     }
 
     public func evaluate(_ item: ScannedItem) -> Leftover? {
@@ -112,7 +115,7 @@ public struct OrphanMatcher: Sendable {
         guard !sources.deletionLog.records.isEmpty else { return nil }
         if let record = sources.deletionLog.record(for: item, owner: owner) { return record }
         // Homebrew knows which app an oddly named file belongs to ("ZoomChat.plist").
-        return sources.casks.casks(for: item).lazy.flatMap(\.bundleIDs)
+        return deletedCasks.casks(for: item).lazy.flatMap(\.bundleIDs)
             .compactMap { sources.deletionLog.record(for: .bundleID($0)) }.first
     }
 
